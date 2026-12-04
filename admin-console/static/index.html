@@ -8,74 +8,103 @@
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header>
+<header class="env">
   <h1>Claude ゲートウェイ管理画面</h1>
-  <div id="env" class="muted"></div>
+  <dl class="envmeta">
+    <div><dt>接続先</dt><dd id="envGw">—</dd></div>
+    <div><dt>ユーザープール</dt><dd id="envPool">—</dd></div>
+    <div><dt>リージョン</dt><dd id="envRegion">—</dd></div>
+  </dl>
+  <button id="statusChip" class="chip" type="button" hidden></button>
 </header>
-<nav id="tabs" role="tablist">
-  <button role="tab" data-tab="users" aria-selected="true">ユーザー</button>
-  <button role="tab" data-tab="groups">グループ</button>
-  <button role="tab" data-tab="models">モデル（グループ別）</button>
-  <button role="tab" data-tab="report">利用料</button>
-  <button role="tab" data-tab="limits">利用上限</button>
-  <button role="tab" data-tab="apply">反映（デプロイ）<span id="pendingDot" class="dot" hidden></span></button>
+<nav id="tabs" role="tablist" aria-label="管理メニュー">
+  <button role="tab" id="t-users" aria-controls="tab-users" data-tab="users">ユーザー</button>
+  <button role="tab" id="t-groups" aria-controls="tab-groups" data-tab="groups">グループ</button>
+  <button role="tab" id="t-models" aria-controls="tab-models" data-tab="models">モデル（グループ別）<span id="dirtyMark" class="mark" hidden>未保存</span></button>
+  <button role="tab" id="t-report" aria-controls="tab-report" data-tab="report">利用料</button>
+  <button role="tab" id="t-limits" aria-controls="tab-limits" data-tab="limits">利用上限</button>
+  <button role="tab" id="t-apply" aria-controls="tab-apply" data-tab="apply">反映（デプロイ）<span id="applyMark" class="mark" hidden></span></button>
 </nav>
+<div id="alert" role="alert" hidden><p id="alertText"></p><button id="alertClose" type="button" class="ghost">閉じる</button></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <main>
 
-<section id="tab-users" class="tab">
-  <form id="addUser" class="card row">
-    <h2>ユーザーを追加</h2>
-    <label>メールアドレス <input name="email" type="email" required autocomplete="off" placeholder="yamada@example.co.jp"></label>
-    <fieldset><legend>グループ</legend><span class="groupChecks"></span></fieldset>
-    <button type="submit">追加して招待メールを送る</button>
-    <p class="muted small">Cognito の既定のメール送信は1日50通までです。仮パスワードは本人にメールで届きます。</p>
-  </form>
-  <div class="bar"><input id="userFilter" type="search" placeholder="メール・グループで絞り込み"><button class="ghost" data-reload="users">再読み込み</button></div>
-  <table class="list">
-    <thead><tr><th>メールアドレス</th><th>状態</th><th>グループ</th><th class="num">今日</th><th class="num">今週</th><th class="num">今月</th><th>効いている上限（日／週／月）</th><th></th></tr></thead>
+<section id="tab-users" class="tab" role="tabpanel" aria-labelledby="t-users">
+  <details class="adder">
+    <summary>ユーザーを追加</summary>
+    <form id="addUser" class="row" novalidate>
+      <label>メールアドレス <input name="email" type="email" required autocomplete="off" placeholder="例: yamada@example.co.jp" aria-describedby="addUserNote"></label>
+      <fieldset><legend>グループ</legend><span class="groupChecks"></span></fieldset>
+      <button type="submit">追加して招待メールを送る</button>
+      <p id="addUserNote" class="muted small">仮パスワード入りの招待メールが本人に届きます。Cognito の既定のメール送信は1日50通までです。</p>
+    </form>
+  </details>
+  <div class="bar">
+    <input id="userFilter" type="search" placeholder="メール・グループで絞り込み" aria-label="ユーザーを絞り込み">
+    <span class="spacer"></span>
+    <button class="ghost" data-reload="users" type="button">再読み込み</button>
+  </div>
+  <div class="scroll">
+  <table class="list" id="userTable">
+    <thead><tr>
+      <th scope="col">メールアドレス</th><th scope="col">状態</th><th scope="col">グループ</th>
+      <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="daily" type="button">今日</button></th>
+      <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="weekly" type="button">今週</button></th>
+      <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="monthly" type="button">今月</button></th>
+      <th scope="col">効いている上限（日／週／月）</th><th scope="col"><span class="sr">操作</span></th>
+    </tr></thead>
     <tbody id="userRows"></tbody>
   </table>
-  <p class="muted small">利用額は UTC 基準（今日は 9:00 JST から、今週は月曜 9:00 JST から、今月は1日 9:00 JST から）の定価ベースの概算です。グループの変更・無効化は、本人の次のトークン更新（最大1時間）で効きます。</p>
+  </div>
+  <p class="muted small note">利用額は定価ベースの概算です。今日は 9:00 JST、今週は月曜 9:00 JST、今月は1日 9:00 JST に 0 に戻ります。グループの変更と無効化は、本人の次のトークン更新（最大1時間）で効きます。</p>
 </section>
 
-<section id="tab-groups" class="tab" hidden>
-  <form id="addGroup" class="card row">
-    <h2>グループを追加</h2>
-    <label>グループ名 <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" placeholder="claude-sales"></label>
-    <label>説明 <input name="description" placeholder="営業部"></label>
-    <fieldset><legend>使えるモデル（選ぶとモデル設定も追加。反映が必要）</legend><span class="modelChecks"></span></fieldset>
-    <button type="submit">追加</button>
-  </form>
-  <div class="bar"><button class="ghost" data-reload="groups">再読み込み</button></div>
+<section id="tab-groups" class="tab" role="tabpanel" aria-labelledby="t-groups" hidden>
+  <details class="adder">
+    <summary>グループを追加</summary>
+    <form id="addGroup" class="row" novalidate>
+      <label>グループ名 <input name="name" required placeholder="例: claude-sales" autocomplete="off" aria-describedby="groupNameNote"></label>
+      <label>説明 <input name="description" placeholder="例: 営業部" autocomplete="off"></label>
+      <fieldset><legend>使えるモデル</legend><span class="modelChecks"></span></fieldset>
+      <button type="submit">追加</button>
+      <p id="groupNameNote" class="muted small">英数字と . _ - の64文字以内。モデルを選ぶとモデル設定にも行を追加します（利用者に届くのは反映のあと）。選ばないと基本ポリシーのモデルになります。</p>
+    </form>
+  </details>
+  <div class="bar"><span class="spacer"></span><button class="ghost" data-reload="groups" type="button">再読み込み</button></div>
+  <div class="scroll">
   <table class="list">
-    <thead><tr><th>グループ</th><th>説明</th><th class="num">人数</th><th>使えるモデル</th><th>上限（1人あたり 日／週／月）</th><th class="num">今日</th><th class="num">今週</th><th class="num">今月</th><th></th></tr></thead>
+    <thead><tr><th scope="col">グループ</th><th scope="col">説明</th><th scope="col" class="num">人数</th><th scope="col">使えるモデル</th><th scope="col">1人あたりの上限（日／週／月）</th><th scope="col" class="num">今日</th><th scope="col" class="num">今週</th><th scope="col" class="num">今月</th><th scope="col"><span class="sr">操作</span></th></tr></thead>
     <tbody id="groupRows"></tbody>
   </table>
-  <p class="muted small">グループの利用額は、その日に所属していたメンバーの合計です。複数のグループに入っている人は、それぞれのグループに数えます。「使えるモデル」は反映済みかどうかに関係なく、今のテンプレートの内容です。</p>
+  </div>
+  <p class="muted small note">上限の「—」は未設定で、全社の既定値が効きます。グループの利用額は、その日に所属していたメンバーの合計です（複数のグループに入っている人は、それぞれに数えます）。</p>
 </section>
 
-<section id="tab-models" class="tab" hidden>
+<section id="tab-models" class="tab" role="tabpanel" aria-labelledby="t-models" hidden>
   <div class="card">
-    <h2>グループごとの利用可能モデル</h2>
-    <p class="muted">上から順に判定し、最初に一致した行のモデルが使えます。どの行にも一致しない人には最後の「基本ポリシー」が使われます。保存すると gateway.yaml.template を書き換えます（元のファイルは data/backups に控えます）。利用者に届けるには「反映（デプロイ）」が必要です。</p>
+    <h2>グループごとに使えるモデル</h2>
+    <p class="lead">上の行から順に判定し、最初に当てはまった行のモデルが使えます。どの行にも当てはまらない人には、最後の基本ポリシーが使われます。</p>
     <div id="policyMsgs"></div>
+    <div class="scroll">
     <table class="list" id="policyTable">
-      <thead><tr><th>#</th><th>対象グループ</th><th id="modelHeads">モデル</th><th></th></tr></thead>
+      <thead><tr><th scope="col" class="num">順</th><th scope="col">対象グループ</th><th scope="col">使えるモデル</th><th scope="col"><span class="sr">操作</span></th></tr></thead>
       <tbody id="policyRows"></tbody>
     </table>
-    <div class="bar">
-      <button id="addPolicy" class="ghost" type="button">行を追加</button>
-      <span class="spacer"></span>
-      <button id="resetPolicies" class="ghost" type="button">変更を取り消す</button>
-      <button id="savePolicies" type="button">テンプレートに保存</button>
     </div>
     <p id="unmatched" class="muted small"></p>
+    <div class="savebar">
+      <button id="addPolicy" class="ghost" type="button">行を追加</button>
+      <span class="spacer"></span>
+      <span id="draftState" class="muted"></span>
+      <button id="resetPolicies" class="ghost" type="button">変更を取り消す</button>
+      <button id="savePolicies" type="button">設定を保存</button>
+    </div>
+    <p class="muted small">保存すると gateway.yaml.template の managed.policies を書き換えます（元のファイルは data/backups に控えます）。保存しただけでは利用者に届きません。「反映（デプロイ）」で届けます。</p>
   </div>
 </section>
 
-<section id="tab-report" class="tab" hidden>
-  <form id="reportForm" class="card row">
+<section id="tab-report" class="tab" role="tabpanel" aria-labelledby="t-report" hidden>
+  <form id="reportForm" class="card row" novalidate>
     <h2>利用料レポート</h2>
     <label>集計単位
       <select name="by"><option value="actor">ユーザーごと</option><option value="rbac_group_id">グループごと</option></select></label>
@@ -85,55 +114,67 @@
         <option value="last7">直近7日</option><option value="custom">日付を指定</option>
       </select></label>
     <label>開始日 <input name="start" type="date"></label>
-    <label>終了日（含まない） <input name="end" type="date"></label>
+    <label>終了日 <input name="end" type="date"></label>
     <button type="submit">集計</button>
     <button id="csv" type="button" class="ghost" disabled>CSV を保存</button>
+    <p class="muted small">日付は UTC の日です（その日の 9:00 JST から翌日 9:00 JST まで）。一度に集計できるのは31日までです。定価ベースの概算なので、確定額は AWS の請求で確認します。</p>
   </form>
   <p id="reportInfo" class="muted"></p>
-  <table class="list">
+  <div class="scroll">
+  <table class="list" id="reportTable">
     <thead id="reportHead"></thead>
     <tbody id="reportRows"></tbody>
     <tfoot id="reportFoot"></tfoot>
   </table>
-  <p class="muted small">日付は UTC です（1日は 9:00 JST から翌 9:00 JST まで）。一度に集計できるのは31日までです。ゲートウェイの定価ベースの概算なので、確定額は AWS の請求で確認します。</p>
+  </div>
 </section>
 
-<section id="tab-limits" class="tab" hidden>
-  <form id="limitForm" class="card row">
-    <h2>利用上限を設定（同じ対象・期間は上書き）</h2>
+<section id="tab-limits" class="tab" role="tabpanel" aria-labelledby="t-limits" hidden>
+  <form id="limitForm" class="card row" novalidate>
+    <h2>利用上限を設定</h2>
     <label>対象
       <select name="type"><option value="user">ユーザー</option><option value="rbac_group">グループ（1人あたり）</option><option value="organization">全社の既定値</option></select></label>
-    <label id="limitTarget">ユーザー <select name="target"></select></label>
+    <label id="limitTarget"><span id="limitTargetLabel">ユーザー</span> <select name="target"></select></label>
     <label>期間
-      <select name="period"><option value="daily">日（毎日 9:00 JST リセット）</option><option value="weekly">週（月曜 9:00 JST）</option><option value="monthly" selected>月（1日 9:00 JST）</option></select></label>
-    <label>上限（ドル） <input name="dollars" type="number" min="0" step="0.01" placeholder="100"></label>
+      <select name="period"><option value="daily">日（毎日 9:00 JST に戻る）</option><option value="weekly">週（月曜 9:00 JST）</option><option value="monthly" selected>月（1日 9:00 JST）</option></select></label>
+    <label>上限（ドル） <input name="dollars" type="text" inputmode="decimal" placeholder="例: 100" autocomplete="off"></label>
     <label class="check"><input name="unlimited" type="checkbox"> 上限なしにする</label>
     <button type="submit">設定</button>
+    <p class="muted small">同じ対象・同じ期間にもう一度設定すると上書きします。すぐに効きます（再デプロイは不要）。</p>
   </form>
-  <div class="bar"><input id="limitFilter" type="search" placeholder="対象で絞り込み"><button class="ghost" data-reload="limits">再読み込み</button></div>
-  <table class="list">
-    <thead><tr><th>種類</th><th>対象</th><th>期間</th><th class="num">上限</th><th>更新日時</th><th></th></tr></thead>
+  <details class="rule">
+    <summary>上限の決まり方</summary>
+    <p>個人の上限 → グループの上限（複数所属なら一番厳しいもの）→ 全社の既定値 → 上限なし、の順に、最初に見つかったものが効きます。日・週・月は別々に判定し、どれか1つを超えると止まります。「上限なし」を設定すると、下の順位の既定値を打ち消して無制限にします。行を削除すると、次の順位の上限が効きます。</p>
+  </details>
+  <div class="bar">
+    <input id="limitFilter" type="search" placeholder="対象で絞り込み" aria-label="上限を絞り込み">
+    <span class="spacer"></span>
+    <button class="ghost" data-reload="limits" type="button">再読み込み</button>
+  </div>
+  <div class="scroll">
+  <table class="list" id="limitTable">
+    <thead><tr><th scope="col" class="w-kind">種類</th><th scope="col">対象</th><th scope="col" class="w-per">期間</th><th scope="col" class="num w-amt">上限</th><th scope="col" class="w-time">更新日時</th><th scope="col"><span class="sr">操作</span></th></tr></thead>
     <tbody id="limitRows"></tbody>
   </table>
-  <p class="muted small">決まり方: 個人 → グループ（複数所属なら一番厳しいもの）→ 全社の既定値 → 上限なし。日・週・月は別々に判定し、どれか1つを超えると止まります。「上限なし」は上位の既定値を打ち消して無制限にします。行を削除すると、次の順位の上限が効きます。変更はすぐに効きます（再デプロイ不要）。</p>
+  </div>
 </section>
 
-<section id="tab-apply" class="tab" hidden>
+<section id="tab-apply" class="tab" role="tabpanel" aria-labelledby="t-apply" hidden>
   <div class="card">
-    <h2>モデル設定を反映（deploy.sh）</h2>
-    <p id="applyInfo" class="muted"></p>
-    <ol class="muted small">
-      <li>.env の値で gateway.yaml を組み立て（stamp-config.sh）、policies を検査します。問題があればここで止まり、デプロイしません。</li>
-      <li>./scripts/deploy.sh を実行します。10〜15分かかります。この間も他の画面は使えます。</li>
-      <li>管理画面を止めても deploy.sh は止まりません。ログは data/logs に残ります。</li>
-    </ol>
-    <div class="bar"><button id="applyBtn" type="button">反映する</button><span id="applyState"></span></div>
-    <pre id="applyLog" tabindex="0"></pre>
+    <h2>モデル設定を利用者に反映する</h2>
+    <div id="applyResult"></div>
+    <div id="applyDiff"></div>
+    <div class="bar"><button id="applyBtn" type="button">反映する</button><span id="applyState" class="state"></span></div>
+    <p class="muted small">反映すると、.env の値で設定ファイルを組み立てて検査し（stamp-config.sh）、通ったときだけ ./scripts/deploy.sh を実行します。10〜15分かかります。その間も他の画面は使えます。管理画面を止めても deploy.sh は止まりません。</p>
+    <details id="logBox" class="log" hidden>
+      <summary>実行ログ <span id="logPath" class="muted small"></span></summary>
+      <pre id="applyLog" tabindex="0"></pre>
+    </details>
   </div>
 </section>
 </main>
 
-<dialog id="dlg">
+<dialog id="dlg" aria-labelledby="dlgTitle">
   <form method="dialog">
     <h3 id="dlgTitle"></h3>
     <div id="dlgBody"></div>
