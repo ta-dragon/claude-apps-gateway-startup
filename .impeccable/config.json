@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "border-accent-on-rounded",
+        "value": "*",
+        "files": [
+          "admin-console/static/style.css"
+        ],
+        "createdAt": "2026-12-04T16:23:21.579Z",
+        "reason": "Claude: flagged nav tab underline (style.css L16) sets border-radius: 0, so no rounded corner; active-tab underline is intentional"
+      }
+    ]
+  }
+}

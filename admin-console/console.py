@@ -1,0 +1,1104 @@
+#!/usr/bin/env python3
+"""claude-apps-gateway 管理画面（作業用 PC のローカル専用）
+
+使い方（WSL のターミナルで、AWS_PROFILE と AWS_REGION を設定し VPN に接続してから）:
+    python3 console.py
+表示された http://127.0.0.1:8765/?t=... をブラウザで開く。
+
+必要なもの: Python 3.10 以上、PyYAML（python3-yaml）、AWS CLI v2。追加のインストールは不要。
+"""
+import copy
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / "static"
+DATA = Path(os.environ.get("CONSOLE_DATA_DIR", str(HERE / "data")))
+PORT = int(os.environ.get("CONSOLE_PORT", "18765"))
+GATEWAY_DIR = Path(os.path.expanduser(os.environ.get(
+    "GATEWAY_DIR", "~/anthropic-on-aws/claude-apps-gateway/cdk")))
+TEMPLATE = GATEWAY_DIR / "gateway.yaml.template"
+
+GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+EMAIL_RE = re.compile(r"^[^@\s,;\"'<>]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+USERNAME_RE = re.compile(r"^[\w.@+-]{1,128}$")
+LIMIT_ID_RE = re.compile(r"^spl_[A-Za-z0-9]{1,64}$")
+PERIODS = ("daily", "weekly", "monthly")
+
+
+class Fail(Exception):
+    """画面にそのまま表示するエラー。"""
+
+    def __init__(self, msg, status=400):
+        super().__init__(msg)
+        self.status = status
+
+
+# ---------------------------------------------------------------- 設定の読み込み
+def read_env_file(path):
+    """.env から必要な値だけを読む（シークレットは保持しない）。"""
+    want = {"GATEWAY_NAME", "GATEWAY_HOSTNAME", "OIDC_ISSUER", "ALLOWED_EMAIL_DOMAINS", "BEDROCK_REGION"}
+    out = {}
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$", line)
+            if m and m.group(1) in want:
+                v = m.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                    v = v[1:-1]
+                out[m.group(1)] = v
+    except FileNotFoundError:
+        pass
+    return out
+
+
+ENV = read_env_file(GATEWAY_DIR / ".env")
+REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
+POOL_ID = os.environ.get("POOL_ID") or (ENV.get("OIDC_ISSUER", "").rstrip("/").rsplit("/", 1)[-1] if ENV.get("OIDC_ISSUER") else "")
+GW = (os.environ.get("GW") or (f"https://{ENV['GATEWAY_HOSTNAME']}" if ENV.get("GATEWAY_HOSTNAME") else "")).rstrip("/")
+ADMIN_SECRET_ID = os.environ.get("ADMIN_KEY_SECRET") or f"{ENV.get('GATEWAY_NAME', 'claude-gateway')}-admin-write-key"
+ALLOWED_DOMAINS = [d.strip().lower() for d in ENV.get("ALLOWED_EMAIL_DOMAINS", "").split(",") if d.strip()]
+ADMIN_KEY = None  # Secrets Manager から取り出してメモリにだけ置く
+
+LOCK = threading.RLock()  # Cognito・テンプレートの書き換えを1つずつ行う
+
+
+# ---------------------------------------------------------------- 監査ログ
+def audit(action, target, ok, detail=None):
+    DATA.mkdir(parents=True, exist_ok=True)
+    rec = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+           "action": action, "target": target, "ok": ok}
+    if detail is not None:
+        rec["detail"] = detail
+    with open(DATA / "audit.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------- AWS CLI
+def aws(*args, timeout=60):
+    cmd = ["aws", *args, "--output", "json"]
+    if REGION:
+        cmd += ["--region", REGION]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Fail("aws コマンドが見つかりません（手順0-6）", 500)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"aws {args[0]} {args[1]} が {timeout} 秒以内に終わりませんでした", 504)
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout).strip().splitlines()
+        raise Fail(f"aws {args[0]} {args[1]} が失敗しました: {msg[-1] if msg else p.returncode}", 502)
+    out = p.stdout.strip()
+    return json.loads(out) if out else {}
+
+
+def cognito(op, *args, **kw):
+    return aws("cognito-idp", op, "--user-pool-id", POOL_ID, *args, **kw)
+
+
+def attr(user, name):
+    for a in user.get("Attributes") or user.get("UserAttributes") or []:
+        if a.get("Name") == name:
+            return a.get("Value")
+    return None
+
+
+def list_groups():
+    gs = cognito("list-groups").get("Groups", [])
+    return [{"name": g["GroupName"], "description": g.get("Description") or ""} for g in gs]
+
+
+def list_users():
+    users = cognito("list-users", timeout=120).get("Users", [])
+    out = {}
+    for u in users:
+        out[u["Username"]] = {
+            "username": u["Username"], "sub": attr(u, "sub"), "email": attr(u, "email"),
+            "enabled": bool(u.get("Enabled", True)), "status": u.get("UserStatus"),
+            "created": u.get("UserCreateDate"), "groups": []}
+    return out
+
+
+def users_with_groups():
+    users = list_users()
+    groups = list_groups()
+    for g in groups:
+        for u in cognito("list-users-in-group", "--group-name", g["name"], timeout=120).get("Users", []):
+            if u["Username"] in users:
+                users[u["Username"]]["groups"].append(g["name"])
+    return list(users.values()), groups
+
+
+def find_user(username):
+    if not isinstance(username, str) or not USERNAME_RE.match(username):
+        raise Fail("ユーザー名の形式が正しくありません")
+    u = cognito("admin-get-user", "--username", username)
+    return {"username": u["Username"], "sub": attr(u, "sub"), "email": attr(u, "email"),
+            "enabled": bool(u.get("Enabled", True))}
+
+
+# ---------------------------------------------------------------- 管理 API
+def load_admin_key():
+    global ADMIN_KEY
+    v = aws("secretsmanager", "get-secret-value", "--secret-id", ADMIN_SECRET_ID)
+    key = (v.get("SecretString") or "").strip()
+    if len(key) < 32:
+        raise Fail(f"{ADMIN_SECRET_ID} の値が取り出せないか短すぎます", 500)
+    ADMIN_KEY = key
+
+
+def gw(method, path, query=None, body=None, timeout=30):
+    if not GW:
+        raise Fail("ゲートウェイの URL（GW）が分かりません", 500)
+    if ADMIN_KEY is None:
+        load_admin_key()
+    url = GW + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query, doseq=True)
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("x-api-key", ADMIN_KEY)
+    if data is not None:
+        req.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            txt = r.read().decode()
+            return json.loads(txt) if txt else {}
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode())["error"]["message"]
+        except Exception:
+            msg = e.reason
+        raise Fail(f"ゲートウェイが HTTP {e.code} を返しました: {msg}", 502)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise Fail(f"ゲートウェイに接続できません（VPN 接続と GW={GW} を確認）: {getattr(e, 'reason', e)}", 502)
+
+
+def all_limits():
+    out, after = [], None
+    for _ in range(100):
+        q = {"limit": 100}
+        if after:
+            q["after_id"] = after
+        r = gw("GET", "/v1/organizations/spend_limits", q)
+        out += r.get("data", [])
+        if not r.get("has_more"):
+            return out
+        after = r.get("last_id")
+    raise Fail("上限の一覧が多すぎます", 500)
+
+
+def effective_for(subs):
+    rows = []
+    for i in range(0, len(subs), 100):
+        r = gw("GET", "/v1/organizations/spend_limits/effective", {"user_ids[]": subs[i:i + 100]})
+        rows += r.get("data", [])
+    return rows
+
+
+def cost_report(start, end, group_by):
+    out, page = [], None
+    for _ in range(50):
+        q = {"starting_at": start, "ending_at": end, "group_by[]": [group_by], "limit": 1000}
+        if page:
+            q["page"] = page
+        r = gw("GET", "/v1/organizations/analytics/cost", q, timeout=60)
+        out += r.get("data", [])
+        if not r.get("has_more"):
+            return out, r.get("data_refreshed_at")
+        page = r.get("next_page")
+    raise Fail("利用額のデータが多すぎます。期間を短くしてください", 500)
+
+
+def period_starts(now=None):
+    """UTC の今日・今週（月曜始まり）・今月の [開始, 終了)。"""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    d0 = dt.datetime(now.year, now.month, now.day, tzinfo=dt.timezone.utc)
+    w0 = d0 - dt.timedelta(days=d0.weekday())
+    m0 = d0.replace(day=1)
+    m1 = (m0 + dt.timedelta(days=32)).replace(day=1)
+    z = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"daily": (z(d0), z(d0 + dt.timedelta(days=1))),
+            "weekly": (z(w0), z(w0 + dt.timedelta(days=7))),
+            "monthly": (z(m0), z(m1))}
+
+
+# ---------------------------------------------------------------- テンプレート（managed.policies）
+PLACEHOLDER = re.compile(r"@@([A-Z0-9_]+)@@")
+
+
+def parse_template_text(text):
+    """@@TOKEN@@ を仮の値に置き換えて YAML として読む（読むだけ。書き戻しには使わない）。"""
+    lines = []
+    for line in text.splitlines():
+        if re.fullmatch(r"\s*@@[A-Z0-9_]+@@\s*", line):
+            lines.append("# " + line.strip())
+        else:
+            lines.append(PLACEHOLDER.sub(lambda m: f"ATAT_{m.group(1)}_ATAT", line))
+    return yaml.safe_load("\n".join(lines)) or {}
+
+
+def policies_span(text):
+    """managed: の下の policies: ブロックの行範囲 (開始行, 終了行, インデント) を返す。"""
+    lines = text.split("\n")
+    mi = next((i for i, l in enumerate(lines) if re.fullmatch(r"managed:\s*(#.*)?", l)), None)
+    if mi is None:
+        raise Fail("gateway.yaml.template に managed: ブロックがありません（手順2-5）", 500)
+    pi = None
+    for i in range(mi + 1, len(lines)):
+        l = lines[i]
+        if not l.strip():
+            continue
+        ind = len(l) - len(l.lstrip(" "))
+        if ind == 0:
+            break
+        if re.fullmatch(r"\s+policies:\s*(#.*)?", l):
+            pi = i
+            break
+    if pi is None:
+        raise Fail("managed: の下に policies: がありません（手順2-5）", 500)
+    pind = len(lines[pi]) - len(lines[pi].lstrip(" "))
+    end = pi + 1
+    last = pi
+    for i in range(pi + 1, len(lines)):
+        l = lines[i]
+        if not l.strip():
+            continue
+        ind = len(l) - len(l.lstrip(" "))
+        if ind <= pind:
+            break
+        last = i
+    end = last + 1
+    return pi, end, pind
+
+
+class FlowDumper(yaml.SafeDumper):
+    pass
+
+
+def _repr_list(dumper, data):
+    flow = all(not isinstance(x, (dict, list)) for x in data)
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=flow)
+
+
+def _repr_dict(dumper, data):
+    # match: { groups: [a, b] } や banner: { enabled: true, text: ... } のような小さいものだけ1行で書く
+    vals = list(data.values())
+    flow = (len(data) == 0
+            or (len(data) == 1 and isinstance(vals[0], list) and all(not isinstance(x, (dict, list)) for x in vals[0]))
+            or (len(data) <= 3 and all(not isinstance(v, (dict, list)) for v in vals)))
+    return dumper.represent_mapping("tag:yaml.org,2002:map", data, flow_style=flow)
+
+
+FlowDumper.add_representer(list, _repr_list)
+FlowDumper.add_representer(dict, _repr_dict)
+
+
+def dump_policies(pols, indent):
+    body = yaml.dump(pols, Dumper=FlowDumper, sort_keys=False, allow_unicode=True, width=1000, indent=2)
+    pad = " " * (indent + 2)
+    note = f"{pad}# この policies: は管理画面（admin-console）が書き換えます。上から順に判定し、最初に一致したものを使います\n"
+    return note + "".join(pad + l + "\n" for l in body.rstrip("\n").split("\n"))
+
+
+def model_key(p):
+    return "code" if "code" in p or "cli" not in p else "cli"
+
+
+def read_template():
+    try:
+        text = TEMPLATE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise Fail(f"{TEMPLATE} がありません。GATEWAY_DIR を確認してください", 500)
+    try:
+        doc = parse_template_text(text)
+    except yaml.YAMLError as e:
+        raise Fail(f"gateway.yaml.template を YAML として読めません: {e}", 500)
+    return text, doc
+
+
+def catalog(doc):
+    return [{"id": m.get("id"), "label": m.get("label") or m.get("id")}
+            for m in doc.get("models") or [] if isinstance(m, dict) and m.get("id")]
+
+
+def validate_policies(pols, model_ids, known_groups=None):
+    """致命的な問題（NG）と注意（warn）を返す。"""
+    ng, warn = [], []
+    if not isinstance(pols, list) or not pols:
+        return ["managed.policies が空です"], warn
+    seen = {}
+    for i, p in enumerate(pols):
+        name = f"policies[{i}]"
+        if not isinstance(p, dict):
+            ng.append(f"{name} が辞書ではありません")
+            continue
+        if "cli" in p and "code" in p:
+            ng.append(f"{name} に cli: と code: が両方あります（起動に失敗します）")
+        m = p.get("match")
+        last = i == len(pols) - 1
+        if last:
+            if m != {}:
+                ng.append("最後のポリシーが全員向け（match: {}）ではありません")
+        else:
+            gs = (m or {}).get("groups") if isinstance(m, dict) else None
+            if m == {}:
+                ng.append(f"{name} が全員向け（match: {{}}）です。全員向けは最後の1つだけにします")
+            elif isinstance(m, dict) and set(m) == {"groups"} and (not isinstance(gs, list) or not gs):
+                ng.append(f"{name} の groups が空です")
+            for g in gs or []:
+                if not isinstance(g, str) or not GROUP_RE.match(g):
+                    ng.append(f"{name} のグループ名 {g!r} が正しくありません")
+                elif g in seen:
+                    warn.append(f"{g} は policies[{seen[g]}] に先に一致するので、policies[{i}] は {g} には使われません")
+                else:
+                    seen[g] = i
+                if known_groups is not None and isinstance(g, str) and g not in known_groups:
+                    warn.append(f"{g} は Cognito にないグループです")
+        c = p.get(model_key(p)) or {}
+        ms = c.get("availableModels")
+        if not isinstance(ms, list) or not ms:
+            ng.append(f"{name} の availableModels が空です（1つ以上選びます）")
+        else:
+            for mid in ms:
+                if mid not in model_ids:
+                    ng.append(f"{name} の {mid} が models: の一覧にありません")
+        if c.get("enforceAvailableModels") is not True:
+            ng.append(f"{name} の enforceAvailableModels が true ではありません")
+    return ng, warn
+
+
+def template_state():
+    text, doc = read_template()
+    pols = (doc.get("managed") or {}).get("policies") or []
+    cat = catalog(doc)
+    ids = [m["id"] for m in cat]
+    out = []
+    for i, p in enumerate(pols):
+        m = p.get("match") if isinstance(p, dict) else None
+        c = (p.get(model_key(p)) or {}) if isinstance(p, dict) else {}
+        out.append({"src": i, "all": m == {}, "groups": list((m or {}).get("groups") or []) if isinstance(m, dict) else [],
+                    "otherMatch": sorted(k for k in (m or {}) if k != "groups") if isinstance(m, dict) else [],
+                    "models": list(c.get("availableModels") or []), "desktop": isinstance(p, dict) and "desktop" in p})
+    ng, warn = validate_policies(pols, ids)
+    st = load_state()
+    return {"etag": hashlib.sha256(text.encode()).hexdigest(), "models": cat, "policies": out,
+            "ng": ng, "warn": warn, "adminGroups": ((doc.get("admin") or {}).get("admin_groups") or []),
+            "deployed": st.get("deployed_policies"), "deployedAt": st.get("deployed_at"),
+            "pending": st.get("deployed_policies") != pols}
+
+
+def build_policies(doc, edits):
+    """画面からの編集（src, groups, models）を元のポリシーに当てた新しい一覧を作る。"""
+    orig = (doc.get("managed") or {}).get("policies") or []
+    if not isinstance(edits, list) or not edits:
+        raise Fail("policies が空です")
+    used = set()
+    new = []
+    for i, e in enumerate(edits):
+        if not isinstance(e, dict):
+            raise Fail("policies の形式が正しくありません")
+        src = e.get("src")
+        models = e.get("models")
+        if not isinstance(models, list) or not all(isinstance(x, str) for x in models):
+            raise Fail("models の形式が正しくありません")
+        if src is not None:
+            if not isinstance(src, int) or not 0 <= src < len(orig) or src in used:
+                raise Fail("元のポリシーの番号が正しくありません。画面を読み込み直してください", 409)
+            used.add(src)
+            p = copy.deepcopy(orig[src])
+        else:
+            p = {"match": {"groups": []}, "code": {"availableModels": [], "enforceAvailableModels": True}}
+        is_all = isinstance(p.get("match"), dict) and p["match"] == {}
+        if i == len(edits) - 1:
+            if not is_all or src != len(orig) - 1:
+                raise Fail("最後は元の全員向けポリシー（match: {}）にします")
+        else:
+            if is_all:
+                raise Fail("全員向けポリシーは最後から動かせません")
+            groups = e.get("groups")
+            if not isinstance(groups, list) or not groups or not all(isinstance(g, str) and GROUP_RE.match(g) for g in groups):
+                raise Fail(f"{i + 1}番目のポリシーのグループ名が空か、正しくありません")
+            if len(set(groups)) != len(groups):
+                raise Fail(f"{i + 1}番目のポリシーで同じグループが重複しています")
+            if not isinstance(p.get("match"), dict):
+                p["match"] = {}
+            p["match"]["groups"] = groups
+        k = model_key(p)
+        p.setdefault(k, {})
+        p[k]["availableModels"] = models
+        p[k].setdefault("enforceAvailableModels", True)
+        new.append(p)
+    return new
+
+
+def write_policies(etag, edits, reason):
+    with LOCK:
+        text, doc = read_template()
+        if hashlib.sha256(text.encode()).hexdigest() != etag:
+            raise Fail("gateway.yaml.template がほかで変更されています。画面を読み込み直してください", 409)
+        new = build_policies(doc, edits)
+        ids = [m["id"] for m in catalog(doc)]
+        ng, warn = validate_policies(new, ids)
+        if ng:
+            raise Fail("保存できません: " + " / ".join(ng))
+        start, end, ind = policies_span(text)
+        lines = text.split("\n")
+        new_text = "\n".join(lines[:start + 1]) + "\n" + dump_policies(new, ind) + "\n".join(lines[end:])
+        # 書き換えたのが policies だけであることを確かめてから保存する
+        try:
+            nd = parse_template_text(new_text)
+        except yaml.YAMLError as e:
+            raise Fail(f"書き換え後の YAML が読めないため中止しました: {e}", 500)
+        a, b = copy.deepcopy(doc), copy.deepcopy(nd)
+        got = (b.get("managed") or {}).pop("policies", None)
+        (a.get("managed") or {}).pop("policies", None)
+        if got != new or a != b:
+            raise Fail("書き換え後の内容が想定と違うため中止しました（policies 以外が変わる）", 500)
+        bdir = DATA / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        shutil.copy2(TEMPLATE, bdir / f"gateway.yaml.template.{stamp}")
+        fd, tmp = tempfile.mkstemp(dir=str(TEMPLATE.parent), prefix=".gateway.yaml.template.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        os.chmod(tmp, os.stat(TEMPLATE).st_mode & 0o777)
+        os.replace(tmp, TEMPLATE)
+        audit("policies.save", "gateway.yaml.template", True,
+              {"reason": reason, "backup": f"gateway.yaml.template.{stamp}",
+               "policies": [{"groups": (p.get("match") or {}).get("groups", "全員"),
+                             "models": (p.get(model_key(p)) or {}).get("availableModels")} for p in new]})
+        return warn
+
+
+# ---------------------------------------------------------------- 反映（deploy.sh）
+STATE_FILE = DATA / "state.json"
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_state(st):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+class Job:
+    """反映の実行状態。出力はログファイルに直接書き、画面はそれを読む
+    （管理画面を止めても deploy.sh が出力先を失って止まらないようにするため）。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = "idle"  # idle / running / ok / ng
+        self.started = None
+        self.finished = None
+        self.logfile = None
+
+    def log(self, s):
+        with open(self.logfile, "a", encoding="utf-8") as f:
+            f.write(s.rstrip("\n") + "\n")
+
+    def snapshot(self, since):
+        with self.lock:
+            st = {"state": self.state, "started": self.started, "finished": self.finished,
+                  "logfile": str(self.logfile) if self.logfile else None}
+        lines = []
+        if self.logfile and self.logfile.exists():
+            lines = self.logfile.read_text(encoding="utf-8", errors="replace").splitlines()
+        st["lines"] = lines[since:]
+        st["next"] = len(lines)
+        return st
+
+
+JOB = Job()
+
+
+def run_step(title, cmd, env=None):
+    JOB.log(f"$ {title}")
+    with open(JOB.logfile, "a", encoding="utf-8") as out:
+        p = subprocess.Popen(cmd, cwd=str(GATEWAY_DIR), env=env, stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        return p.wait()
+
+
+def apply_worker(policies_at_start):
+    ok = False
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "gw-check.yaml")
+            env = dict(os.environ, OUT=out)
+            # 手順2-10と同じ方法で gateway.yaml を組み立てて検査する
+            rc = run_step("stamp-config.sh（.env の値で gateway.yaml を組み立てる）",
+                          ["bash", "-c", 'set -a; . ./.env; set +a; PUBLIC_URL="https://${GATEWAY_HOSTNAME}" '
+                                         'AWS_REGION="${BEDROCK_REGION}" ./scripts/stamp-config.sh'], env)
+            if rc != 0:
+                JOB.log(f"NG: stamp-config.sh が終了コード {rc} で止まりました。デプロイしていません")
+                return
+            d = yaml.safe_load(Path(out).read_text(encoding="utf-8"))
+            pols = (d.get("managed") or {}).get("policies") or []
+            ids = [m.get("id") for m in d.get("models") or []]
+            ng, warn = validate_policies(pols, ids)
+            for w in warn:
+                JOB.log(f"注意: {w}")
+            if ng:
+                for x in ng:
+                    JOB.log(f"NG: {x}")
+                JOB.log("NG: 検査に通らないためデプロイしていません")
+                return
+            if pols != policies_at_start:
+                JOB.log("NG: 検査の途中で gateway.yaml.template が変わりました。もう一度反映してください")
+                return
+            JOB.log("OK: 組み立てた gateway.yaml の policies を検査しました")
+        rc = run_step("./scripts/deploy.sh", ["./scripts/deploy.sh"])
+        if rc != 0:
+            JOB.log(f"NG: deploy.sh が終了コード {rc} で止まりました。ログを確認して直し、もう一度反映してください")
+            return
+        st = load_state()
+        st["deployed_policies"] = policies_at_start
+        st["deployed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        save_state(st)
+        JOB.log("OK: 反映が終わりました。利用者には次のトークン更新（最大1時間）で届きます")
+        ok = True
+    except Exception as e:  # noqa: BLE001
+        JOB.log(f"NG: 予期しないエラー: {e}")
+    finally:
+        with JOB.lock:
+            JOB.state = "ok" if ok else "ng"
+            JOB.finished = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        audit("apply", "deploy.sh", ok, {"log": str(JOB.logfile)})
+
+
+def start_apply():
+    _, doc = read_template()
+    pols = (doc.get("managed") or {}).get("policies") or []
+    ng, _ = validate_policies(pols, [m["id"] for m in catalog(doc)])
+    if ng:
+        raise Fail("テンプレートの policies に問題があるため反映できません: " + " / ".join(ng))
+    if not (GATEWAY_DIR / "scripts" / "deploy.sh").exists():
+        raise Fail(f"{GATEWAY_DIR}/scripts/deploy.sh がありません", 500)
+    (DATA / "logs").mkdir(parents=True, exist_ok=True)
+    with JOB.lock:
+        if JOB.state == "running":
+            raise Fail("反映（deploy.sh）を実行中です。終わるまで待ってください", 409)
+        JOB.state = "running"
+        JOB.started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        JOB.finished = None
+        JOB.logfile = DATA / "logs" / f"deploy-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+    audit("apply.start", "deploy.sh", True)
+    threading.Thread(target=apply_worker, args=(pols,), daemon=True).start()
+
+
+# ---------------------------------------------------------------- API の処理
+def body_str(b, k, required=True):
+    v = b.get(k)
+    if v is None and not required:
+        return None
+    if not isinstance(v, str) or not v.strip():
+        raise Fail(f"{k} を入力してください")
+    return v.strip()
+
+
+def api_overview():
+    users, groups = users_with_groups()
+    subs = [u["sub"] for u in users if u["sub"]]
+    eff = effective_for(subs) if subs else []
+    by = {}
+    for r in eff:
+        uid = (r.get("scope") or {}).get("user_id")
+        by.setdefault(uid, {})[r.get("period")] = {
+            "spend": r.get("period_to_date_spend"), "limit": r.get("amount"),
+            "source": r.get("source"), "limitId": r.get("spend_limit_id")}
+    for u in users:
+        u["usage"] = by.get(u["sub"], {})
+    users.sort(key=lambda u: (u["email"] or u["username"]).lower())
+    return {"users": users, "groups": groups}
+
+
+def api_groups():
+    groups = list_groups()
+    users, _ = users_with_groups()
+    for g in groups:
+        g["members"] = sum(1 for u in users if g["name"] in u["groups"])
+    ps = period_starts()
+    usage = {}
+    for per, (s, e) in ps.items():
+        rows, _ = cost_report(s, e, "rbac_group_id")
+        for r in rows:
+            gid = (r.get("group") or {}).get("rbac_group_id") or ""
+            usage.setdefault(gid, {})[per] = usage.get(gid, {}).get(per, 0) + float(r["cost"]["amount"])
+    for g in groups:
+        g["usage"] = usage.get(g["name"], {})
+    return {"groups": groups, "ungrouped": usage.get("", {})}
+
+
+def api_create_user(b):
+    email = body_str(b, "email").lower()
+    if not EMAIL_RE.match(email):
+        raise Fail("メールアドレスの形式が正しくありません")
+    groups = b.get("groups") or []
+    if not isinstance(groups, list) or not all(isinstance(g, str) and GROUP_RE.match(g) for g in groups):
+        raise Fail("グループの指定が正しくありません")
+    warn = []
+    if ALLOWED_DOMAINS and email.split("@", 1)[1] not in ALLOWED_DOMAINS:
+        raise Fail(f"{email.split('@', 1)[1]} は .env の ALLOWED_EMAIL_DOMAINS（{', '.join(ALLOWED_DOMAINS)}）にないため、登録してもログインできません")
+    with LOCK:
+        known = {g["name"] for g in list_groups()}
+        bad = [g for g in groups if g not in known]
+        if bad:
+            raise Fail(f"Cognito にないグループです: {', '.join(bad)}")
+        try:
+            cognito("admin-create-user", "--username", email,
+                    "--user-attributes", f"Name=email,Value={email}", "Name=email_verified,Value=true",
+                    "--desired-delivery-mediums", "EMAIL")
+        except Fail as e:
+            audit("user.create", email, False, str(e))
+            raise
+        audit("user.create", email, True)
+        for g in groups:
+            try:
+                cognito("admin-add-user-to-group", "--username", email, "--group-name", g)
+                audit("user.group.add", email, True, g)
+            except Fail as e:
+                audit("user.group.add", email, False, f"{g}: {e}")
+                warn.append(f"ユーザーは作成しましたが、{g} への追加に失敗しました。グループ変更でやり直してください（{e}）")
+    if not groups:
+        warn.append("グループなしで作成しました。基本ポリシー（全員向け）のモデルと上限が適用されます")
+    return {"ok": True, "warn": warn}
+
+
+def api_set_groups(username, b):
+    groups = b.get("groups")
+    if not isinstance(groups, list) or not all(isinstance(g, str) and GROUP_RE.match(g) for g in groups):
+        raise Fail("グループの指定が正しくありません")
+    with LOCK:
+        u = find_user(username)
+        known = {g["name"] for g in list_groups()}
+        bad = [g for g in groups if g not in known]
+        if bad:
+            raise Fail(f"Cognito にないグループです: {', '.join(bad)}")
+        cur = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", u["username"]).get("Groups", [])]
+        errs = []
+        for g in groups:
+            if g not in cur:
+                try:
+                    cognito("admin-add-user-to-group", "--username", u["username"], "--group-name", g)
+                    audit("user.group.add", u["email"], True, g)
+                except Fail as e:
+                    audit("user.group.add", u["email"], False, f"{g}: {e}")
+                    errs.append(str(e))
+        for g in cur:
+            if g not in groups:
+                try:
+                    cognito("admin-remove-user-from-group", "--username", u["username"], "--group-name", g)
+                    audit("user.group.remove", u["email"], True, g)
+                except Fail as e:
+                    audit("user.group.remove", u["email"], False, f"{g}: {e}")
+                    errs.append(str(e))
+        if errs:
+            raise Fail("一部のグループ変更に失敗しました: " + " / ".join(errs), 502)
+    return {"ok": True}
+
+
+def api_user_enable(username, enable):
+    with LOCK:
+        u = find_user(username)
+        if enable:
+            cognito("admin-enable-user", "--username", u["username"])
+            audit("user.enable", u["email"], True)
+            return {"ok": True}
+        cognito("admin-disable-user", "--username", u["username"])
+        audit("user.disable", u["email"], True)
+        try:
+            cognito("admin-user-global-sign-out", "--username", u["username"])
+            audit("user.signout", u["email"], True)
+        except Fail as e:
+            audit("user.signout", u["email"], False, str(e))
+            return {"ok": True, "warn": [f"無効化しましたが、サインアウトに失敗しました（{e}）"]}
+    return {"ok": True}
+
+
+def api_delete_user(username):
+    warn = []
+    with LOCK:
+        u = find_user(username)
+        try:
+            cognito("admin-user-global-sign-out", "--username", u["username"])
+        except Fail as e:
+            warn.append(f"サインアウトに失敗しました（{e}）")
+        try:
+            cognito("admin-delete-user", "--username", u["username"])
+        except Fail as e:
+            audit("user.delete", u["email"], False, str(e))
+            raise
+        audit("user.delete", u["email"], True, {"sub": u["sub"]})
+        if u["sub"]:
+            try:
+                for l in all_limits():
+                    if (l.get("scope") or {}).get("user_id") == u["sub"]:
+                        gw("DELETE", f"/v1/organizations/spend_limits/{l['id']}")
+                        audit("limit.delete", l["id"], True, {"reason": "user deleted", "user": u["email"]})
+            except Fail as e:
+                warn.append(f"ユーザーは削除しましたが、個人の上限の削除に失敗しました。上限の画面で消してください（{e}）")
+    return {"ok": True, "warn": warn}
+
+
+def api_create_group(b):
+    name = body_str(b, "name")
+    if not GROUP_RE.match(name):
+        raise Fail("グループ名は英数字と . _ - の64文字以内で、英数字で始めます")
+    desc = (b.get("description") or "").strip()
+    if len(desc) > 2048:
+        raise Fail("説明が長すぎます")
+    models = b.get("models")
+    warn = []
+    with LOCK:
+        if name in {g["name"] for g in list_groups()}:
+            raise Fail(f"{name} はすでにあります")
+        if models:
+            st = template_state()
+            if st["ng"]:
+                raise Fail("テンプレートの policies に問題があるため、モデル設定を追加できません: " + " / ".join(st["ng"]))
+        args = ["create-group", "--group-name", name]
+        if desc:
+            args += ["--description", desc]
+        cognito(*args)
+        audit("group.create", name, True)
+        if models and any(name in p["groups"] for p in st["policies"]):
+            warn.append(f"{name} のモデル設定はテンプレートにすでにあるため、追加しませんでした。変えるときはモデルの画面を使います")
+        elif models:
+            edits = [{"src": p["src"], "groups": p["groups"], "models": p["models"]} for p in st["policies"]]
+            edits.insert(len(edits) - 1, {"src": None, "groups": [name], "models": models})
+            try:
+                warn += write_policies(st["etag"], edits, f"group {name} created")
+                warn.append("モデル設定をテンプレートに追加しました。「反映」を実行するまで、このグループには基本ポリシーが適用されます")
+            except Fail as e:
+                warn.append(f"グループは作成しましたが、モデル設定の追加に失敗しました。モデルの画面で追加してください（{e}）")
+        else:
+            warn.append("このグループ用のモデル設定がないため、基本ポリシー（全員向け）のモデルが適用されます")
+    return {"ok": True, "warn": warn}
+
+
+def api_delete_group(name):
+    if not GROUP_RE.match(name):
+        raise Fail("グループ名が正しくありません")
+    warn = []
+    with LOCK:
+        members = cognito("list-users-in-group", "--group-name", name).get("Users", [])
+        if members:
+            raise Fail(f"{name} には {len(members)} 人が所属しています。先にユーザーのグループを変更してください")
+        st = template_state()
+        refs = [i + 1 for i, p in enumerate(st["policies"]) if name in p["groups"]]
+        if refs:
+            raise Fail(f"{name} はモデル設定（{', '.join(map(str, refs))}番目のポリシー）で使われています。先にモデルの画面で外して反映してください")
+        if name in st["adminGroups"]:
+            raise Fail(f"{name} は gateway.yaml.template の admin.admin_groups で使われているため削除できません")
+        cognito("delete-group", "--group-name", name)
+        audit("group.delete", name, True)
+        try:
+            for l in all_limits():
+                if (l.get("scope") or {}).get("rbac_group_id") == name:
+                    gw("DELETE", f"/v1/organizations/spend_limits/{l['id']}")
+                    audit("limit.delete", l["id"], True, {"reason": "group deleted", "group": name})
+        except Fail as e:
+            warn.append(f"グループは削除しましたが、グループの上限の削除に失敗しました。上限の画面で消してください（{e}）")
+    return {"ok": True, "warn": warn}
+
+
+def api_save_policies(b):
+    warn = write_policies(b.get("etag"), b.get("policies"), "edited")
+    return {"ok": True, "warn": warn}
+
+
+def api_limits():
+    limits = all_limits()
+    users = list_users()
+    by_sub = {u["sub"]: u["email"] for u in users.values() if u["sub"]}
+    for l in limits:
+        uid = (l.get("scope") or {}).get("user_id")
+        if uid:
+            l["email"] = by_sub.get(uid)
+    return {"limits": limits, "users": sorted(({"sub": u["sub"], "email": u["email"]} for u in users.values() if u["sub"]),
+                                              key=lambda x: (x["email"] or "").lower()),
+            "groups": [g["name"] for g in list_groups()]}
+
+
+def api_set_limit(b):
+    scope = b.get("scope") or {}
+    t = scope.get("type")
+    if t == "organization":
+        sc = {"type": "organization"}
+    elif t == "rbac_group":
+        g = scope.get("rbac_group_id")
+        if not isinstance(g, str) or not GROUP_RE.match(g):
+            raise Fail("グループを選んでください")
+        sc = {"type": "rbac_group", "rbac_group_id": g}
+    elif t == "user":
+        s = scope.get("user_id")
+        if not isinstance(s, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", s):
+            raise Fail("ユーザーを選んでください")
+        sc = {"type": "user", "user_id": s}
+    else:
+        raise Fail("対象の種類が正しくありません")
+    per = b.get("period")
+    if per not in PERIODS:
+        raise Fail("期間は daily / weekly / monthly から選びます")
+    amt = b.get("amount")
+    if amt is not None and (not isinstance(amt, str) or not re.fullmatch(r"\d{1,12}", amt)):
+        raise Fail("金額はセント単位の整数で指定します")
+    body = {"scope": sc, "period": per, "amount": amt}
+    try:
+        r = gw("POST", "/v1/organizations/spend_limits", body=body)
+    except Fail as e:
+        audit("limit.set", json.dumps(sc, ensure_ascii=False), False, {"period": per, "amount": amt, "error": str(e)})
+        raise
+    audit("limit.set", json.dumps(sc, ensure_ascii=False), True, {"period": per, "amount": amt, "id": r.get("id")})
+    return {"ok": True, "limit": r}
+
+
+def api_delete_limit(lid):
+    if not LIMIT_ID_RE.match(lid):
+        raise Fail("上限の ID が正しくありません")
+    gw("DELETE", f"/v1/organizations/spend_limits/{lid}")
+    audit("limit.delete", lid, True)
+    return {"ok": True}
+
+
+def api_report(q):
+    by = q.get("by", ["actor"])[0]
+    if by not in ("actor", "rbac_group_id"):
+        raise Fail("by は actor か rbac_group_id です")
+    try:
+        s = dt.date.fromisoformat(q.get("start", [""])[0])
+        e = dt.date.fromisoformat(q.get("end", [""])[0])
+    except ValueError:
+        raise Fail("期間は YYYY-MM-DD で指定します")
+    if e <= s:
+        raise Fail("終了日は開始日より後にします（終了日はその日を含みません）")
+    if (e - s).days > 31:
+        raise Fail("一度に集計できるのは31日までです")
+    rows, refreshed = cost_report(f"{s}T00:00:00Z", f"{e}T00:00:00Z", by)
+    out = []
+    for r in rows:
+        g = r.get("group") or {}
+        a = g.get("actor") or {}
+        out.append({"user": a.get("user_id"), "email": a.get("email_address"), "name": a.get("name"),
+                    "group": g.get("rbac_group_id"), "cents": float(r["cost"]["amount"])})
+    out.sort(key=lambda x: -x["cents"])
+    return {"rows": out, "refreshed": refreshed}
+
+
+def api_status():
+    st = {"pool": POOL_ID, "gw": GW, "region": REGION, "gatewayDir": str(GATEWAY_DIR),
+          "template": TEMPLATE.exists(), "adminSecret": ADMIN_SECRET_ID, "allowedDomains": ALLOWED_DOMAINS,
+          "dataDir": str(DATA)}
+    return st
+
+
+# ---------------------------------------------------------------- HTTP サーバー
+TOKEN = secrets.token_urlsafe(32)
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "admin-console"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.command, self.path.split("?")[0]))
+
+    def _hdrs(self, code, ctype, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+
+    def send_json(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self._hdrs(code, "application/json; charset=utf-8", {"Content-Length": str(len(b))})
+        self.end_headers()
+        self.wfile.write(b)
+
+    def send_text(self, code, text):
+        b = text.encode()
+        self._hdrs(code, "text/plain; charset=utf-8", {"Content-Length": str(len(b))})
+        self.end_headers()
+        self.wfile.write(b)
+
+    def host_ok(self):
+        return self.headers.get("Host") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+
+    def authed(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "acs" and hmac.compare_digest(v, TOKEN):
+                return True
+        return False
+
+    def route(self, method):
+        if not self.host_ok():
+            return self.send_text(421, "Host が正しくありません")
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path
+        if method == "GET" and path == "/" and "t" in q:
+            if hmac.compare_digest(q["t"][0], TOKEN):
+                self._hdrs(303, "text/plain", {"Location": "/",
+                                               "Set-Cookie": f"acs={TOKEN}; HttpOnly; SameSite=Strict; Path=/"})
+                self.end_headers()
+                return
+            return self.send_text(403, "URL のトークンが違います。起動時に表示された URL を開いてください")
+        if not self.authed():
+            return self.send_text(403, "起動時に表示された URL（?t= 付き）を開いてください")
+        if method == "GET" and not path.startswith("/api/"):
+            name = "index.html" if path == "/" else path.lstrip("/")
+            f = (STATIC / name).resolve()
+            if STATIC.resolve() not in f.parents or not f.is_file():
+                return self.send_text(404, "not found")
+            b = f.read_bytes()
+            self._hdrs(200, MIME.get(f.suffix, "application/octet-stream"), {"Content-Length": str(len(b))})
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        body = {}
+        if method != "GET":
+            origin = self.headers.get("Origin")
+            if self.headers.get("X-Console") != "1" or (origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}")):
+                return self.send_text(403, "画面以外からの変更は受け付けません")
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 1_000_000:
+                return self.send_text(413, "too large")
+            if n:
+                if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    return self.send_text(415, "JSON で送ってください")
+                try:
+                    body = json.loads(self.rfile.read(n))
+                except ValueError:
+                    return self.send_json(400, {"error": "JSON が正しくありません"})
+                if not isinstance(body, dict):
+                    return self.send_json(400, {"error": "JSON が正しくありません"})
+        try:
+            res = self.dispatch(method, path, q, body)
+        except Fail as e:
+            return self.send_json(e.status, {"error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            return self.send_json(500, {"error": f"予期しないエラー: {e}"})
+        if res is None:
+            return self.send_json(404, {"error": "not found"})
+        self.send_json(200, res)
+
+    def dispatch(self, method, path, q, b):
+        seg = [urllib.parse.unquote(s) for s in path.split("/")[2:]]
+        if method == "GET":
+            if seg == ["status"]:
+                return api_status()
+            if seg == ["users"]:
+                return api_overview()
+            if seg == ["groups"]:
+                return api_groups()
+            if seg == ["policies"]:
+                st = template_state()
+                st["knownGroups"] = [g["name"] for g in list_groups()]
+                return st
+            if seg == ["limits"]:
+                return api_limits()
+            if seg == ["report"]:
+                return api_report(q)
+            if seg == ["apply"]:
+                return JOB.snapshot(int((q.get("since") or ["0"])[0] or 0))
+        if method == "POST":
+            if seg == ["users"]:
+                return api_create_user(b)
+            if len(seg) == 3 and seg[0] == "users" and seg[2] == "groups":
+                return api_set_groups(seg[1], b)
+            if len(seg) == 3 and seg[0] == "users" and seg[2] in ("enable", "disable"):
+                return api_user_enable(seg[1], seg[2] == "enable")
+            if seg == ["groups"]:
+                return api_create_group(b)
+            if seg == ["policies"]:
+                return api_save_policies(b)
+            if seg == ["limits"]:
+                return api_set_limit(b)
+            if seg == ["apply"]:
+                start_apply()
+                return {"ok": True}
+        if method == "DELETE":
+            if len(seg) == 2 and seg[0] == "users":
+                return api_delete_user(seg[1])
+            if len(seg) == 2 and seg[0] == "groups":
+                return api_delete_group(seg[1])
+            if len(seg) == 2 and seg[0] == "limits":
+                return api_delete_limit(seg[1])
+        return None
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+
+def main():
+    missing = [n for n, v in (("AWS_REGION", REGION), ("POOL_ID", POOL_ID), ("GW", GW)) if not v]
+    if missing:
+        sys.exit("NG: 次の値が分かりません: " + ", ".join(missing) +
+                 f"\n  AWS_REGION を設定し、GATEWAY_DIR（今: {GATEWAY_DIR}）の .env を読めるようにするか、POOL_ID と GW を設定してください")
+    if not TEMPLATE.exists():
+        sys.exit(f"NG: {TEMPLATE} がありません。GATEWAY_DIR を設定してください")
+    try:
+        aws("sts", "get-caller-identity")
+        load_admin_key()
+    except Fail as e:
+        sys.exit(f"NG: {e}\n  aws sso login と AWS_PROFILE を確認してください")
+    DATA.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA, 0o700)
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"ユーザープール: {POOL_ID}  ゲートウェイ: {GW}  リージョン: {REGION}")
+    print(f"テンプレート: {TEMPLATE}")
+    print("管理画面を開く URL（このターミナルを閉じると止まります。URL は他人に渡さない）:")
+    print(f"  http://127.0.0.1:{PORT}/?t={TOKEN}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        if JOB.state == "running":
+            print("注意: deploy.sh は実行中のまま残ります（ログ: %s）" % JOB.logfile)
+        print("終了しました")
+
+
+if __name__ == "__main__":
+    main()
