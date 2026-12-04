@@ -9,6 +9,7 @@
 """
 import copy
 import datetime as dt
+import fcntl
 import hashlib
 import hmac
 import json
@@ -78,6 +79,30 @@ GW = (os.environ.get("GW") or (f"https://{ENV['GATEWAY_HOSTNAME']}" if ENV.get("
 ADMIN_SECRET_ID = os.environ.get("ADMIN_KEY_SECRET") or f"{ENV.get('GATEWAY_NAME', 'claude-gateway')}-admin-write-key"
 ALLOWED_DOMAINS = [d.strip().lower() for d in ENV.get("ALLOWED_EMAIL_DOMAINS", "").split(",") if d.strip()]
 ADMIN_KEY = None  # Secrets Manager から取り出してメモリにだけ置く
+ACCOUNT = ""  # 起動時に sts get-caller-identity で確かめた AWS アカウント
+
+
+def check_gw_url(url):
+    """書き込み用の管理 API キーを送る先として正しいか。問題があれば理由を返す。"""
+    p = urllib.parse.urlsplit(url)
+    if p.username or p.password or p.query or p.fragment or p.path not in ("", "/"):
+        return f"GW（{url}）にはパス・認証情報・? 以降を含めず、https://ホスト名 の形で指定します"
+    if p.scheme == "https" and p.hostname:
+        return None
+    if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost", "::1"):
+        return None  # 作業用 PC 上の試験用ゲートウェイだけ http を認める
+    return f"GW（{url}）は https:// で始めます（http は 127.0.0.1・localhost だけ）"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """リダイレクトを追わない（追うと x-api-key が転送先にも送られるため）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"リダイレクト（{newurl}）は追いません。GW を確認してください",
+                                     headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 LOCK = threading.RLock()  # Cognito・テンプレートの書き換えを1つずつ行う
 
@@ -164,6 +189,12 @@ def list_tags():
     return [tag_meta(g) for g in list_groups(include_tags=True) if is_tag(g["name"])]
 
 
+def tag_archive():
+    """削除した部署の表示名と上の部署（state.json に残したもの）。"""
+    a = load_state().get("tag_archive")
+    return a if isinstance(a, dict) else {}
+
+
 def tag_chain(name, tags):
     """その部署と、上の部署すべて（近い順）。"""
     by = {t["name"]: t for t in tags}
@@ -222,6 +253,9 @@ def load_admin_key():
 def gw(method, path, query=None, body=None, timeout=30):
     if not GW:
         raise Fail("ゲートウェイの URL（GW）が分かりません", 500)
+    bad = check_gw_url(GW)
+    if bad:
+        raise Fail(bad, 500)
     if ADMIN_KEY is None:
         load_admin_key()
     url = GW + path
@@ -233,7 +267,7 @@ def gw(method, path, query=None, body=None, timeout=30):
     if data is not None:
         req.add_header("content-type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with OPENER.open(req, timeout=timeout) as r:
             txt = r.read().decode()
             return json.loads(txt) if txt else {}
     except urllib.error.HTTPError as e:
@@ -261,10 +295,21 @@ def all_limits():
 
 
 def effective_for(subs):
+    """利用者ごとの実効上限と利用額。応答はページに分かれるので、next_page を最後までたどる。"""
     rows = []
     for i in range(0, len(subs), 100):
-        r = gw("GET", "/v1/organizations/spend_limits/effective", {"user_ids[]": subs[i:i + 100]})
-        rows += r.get("data", [])
+        page = None
+        for _ in range(100):
+            q = {"user_ids[]": subs[i:i + 100], "limit": 1000}
+            if page:
+                q["page"] = page
+            r = gw("GET", "/v1/organizations/spend_limits/effective", q)
+            rows += r.get("data", [])
+            page = r.get("next_page")
+            if not page:
+                break
+        else:
+            raise Fail("利用額の応答が終わりません（next_page が続きます）", 502)
     return rows
 
 
@@ -373,6 +418,13 @@ def dump_policies(pols, indent):
     return note + "".join(pad + l + "\n" for l in body.rstrip("\n").split("\n"))
 
 
+def policy_groups(p):
+    """生のポリシー（辞書）の match.groups。"""
+    m = p.get("match") if isinstance(p, dict) else None
+    gs = m.get("groups") if isinstance(m, dict) else None
+    return gs if isinstance(gs, list) else []
+
+
 def model_key(p):
     return "code" if "code" in p or "cli" not in p else "cli"
 
@@ -454,9 +506,11 @@ def template_state():
                     "models": list(c.get("availableModels") or []), "desktop": isinstance(p, dict) and "desktop" in p})
     ng, warn = validate_policies(pols, ids)
     st = load_state()
+    dep = st.get("deployed_policies")
     return {"etag": hashlib.sha256(text.encode()).hexdigest(), "models": cat, "policies": out,
             "ng": ng, "warn": warn, "adminGroups": ((doc.get("admin") or {}).get("admin_groups") or []),
-            "deployed": st.get("deployed_policies"), "deployedAt": st.get("deployed_at"),
+            "deployed": dep, "deployedAt": st.get("deployed_at"),
+            "deployedGroups": sorted({g for p in dep or [] for g in policy_groups(p)}),
             "pending": st.get("deployed_policies") != pols}
 
 
@@ -506,6 +560,9 @@ def build_policies(doc, edits):
 
 def write_policies(etag, edits, reason):
     with LOCK:
+        # 反映中に書き換えると、検査した内容と deploy.sh が使う内容がずれるため止める
+        if JOB.busy():
+            raise Fail("反映（deploy.sh）の実行中は、モデル設定を保存できません。反映が終わってから保存してください", 409)
         text, doc = read_template()
         if hashlib.sha256(text.encode()).hexdigest() != etag:
             raise Fail("gateway.yaml.template がほかで変更されています。画面を読み込み直してください", 409)
@@ -561,9 +618,119 @@ def save_state(st):
     os.replace(tmp, STATE_FILE)
 
 
+APPLY_LOCK = DATA / "apply.lock"  # 反映中は、この管理画面か deploy.sh を包む bash がこのファイルの flock を持つ
+APPLY_RUN = DATA / "apply.json"   # 実行中・直近の反映の記録（管理画面を再起動しても引き継ぐ）
+APPLY_RC = DATA / "apply.rc"      # deploy.sh の終了コード
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def template_etag():
+    text, _ = read_template()
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def lock_apply():
+    """反映のロックを取る。ほかのプロセス（前の管理画面が始めた deploy.sh など）が持っていれば None。"""
+    DATA.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(APPLY_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def read_run():
+    try:
+        return json.loads(APPLY_RUN.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def write_run(run):
+    tmp = APPLY_RUN.with_suffix(".tmp")
+    tmp.write_text(json.dumps(run, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, APPLY_RUN)
+
+
+def run_log(run, s):
+    with open(run["logfile"], "a", encoding="utf-8") as f:
+        f.write(s.rstrip("\n") + "\n")
+
+
+def deploy_target():
+    """deploy.sh が実際に使う値（GATEWAY_DIR の .env と今の AWS 認証情報）と、画面の接続先との食い違い。"""
+    env = read_env_file(GATEWAY_DIR / ".env")
+    m = re.fullmatch(r"https://cognito-idp\.([a-z0-9-]+)\.amazonaws\.com/([\w-]+)", env.get("OIDC_ISSUER", "").rstrip("/"))
+    try:
+        account = str(aws("sts", "get-caller-identity").get("Account") or "")
+    except Fail:
+        account = ""
+    t = {"dir": str(GATEWAY_DIR), "account": account, "hostname": env.get("GATEWAY_HOSTNAME") or "",
+         "pool": m.group(2) if m else "", "region": m.group(1) if m else "",
+         "bedrockRegion": env.get("BEDROCK_REGION") or ""}
+    problems = []
+    gw_host = urllib.parse.urlsplit(GW).netloc
+    if t["hostname"] != gw_host:
+        problems.append(f"画面の接続先 {gw_host} と、.env の GATEWAY_HOSTNAME（{t['hostname'] or 'なし'}）が違います")
+    if t["pool"] != POOL_ID:
+        problems.append(f"画面のユーザープール {POOL_ID} と、.env の OIDC_ISSUER のプール（{t['pool'] or '読めません'}）が違います")
+    if t["region"] != REGION:
+        problems.append(f"画面のリージョン {REGION} と、.env の OIDC_ISSUER のリージョン（{t['region'] or '読めません'}）が違います")
+    if not account:
+        problems.append("AWS アカウントを確かめられません（aws sso login と AWS_PROFILE を確認）")
+    elif ACCOUNT and account != ACCOUNT:
+        problems.append(f"管理画面を起動したときの AWS アカウント {ACCOUNT} と、今のアカウント {account} が違います")
+    t["problems"] = problems
+    return t
+
+
+TARGET_KEYS = ("dir", "account", "hostname", "pool", "region")
+
+
+def finish_run(run):
+    """deploy.sh の終了コードとテンプレートを確かめ、反映の結果を記録する。"""
+    ok = False
+    try:
+        rc = int(APPLY_RC.read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError):
+        rc = None
+    if run.get("phase") != "deploy":
+        run_log(run, "NG: 検査の途中で管理画面が止まりました。deploy.sh は実行していません。もう一度反映してください")
+    elif rc is None:
+        run_log(run, "NG: deploy.sh の終了コードが分かりません（途中で止められた可能性があります）。"
+                     "ログと AWS の状態を確かめ、もう一度反映してください")
+    elif rc != 0:
+        run_log(run, f"NG: deploy.sh が終了コード {rc} で止まりました。ログを確認して直し、もう一度反映してください")
+    else:
+        try:
+            cur = template_etag()
+        except Fail:
+            cur = None
+        if cur != run["etag"]:
+            run_log(run, "NG: 反映の途中で gateway.yaml.template が書き換えられたため、どちらの内容が反映されたか分かりません。"
+                         "内容を確かめ、もう一度反映してください")
+        else:
+            st = load_state()
+            st["deployed_policies"] = run["policies"]
+            st["deployed_at"] = now_iso()
+            save_state(st)
+            run_log(run, "OK: 反映が終わりました。利用者には次のトークン更新（最大1時間）で届きます")
+            ok = True
+    run["result"] = "ok" if ok else "ng"
+    run["finished"] = now_iso()
+    write_run(run)
+    audit("apply", "deploy.sh", ok, {"log": run["logfile"], "rc": rc, "target": run.get("target")})
+
+
 class Job:
     """反映の実行状態。出力はログファイルに直接書き、画面はそれを読む
-    （管理画面を止めても deploy.sh が出力先を失って止まらないようにするため）。"""
+    （管理画面を止めても deploy.sh が出力先を失って止まらないようにするため）。
+    実行の記録は apply.json に残すので、管理画面を再起動しても、続いている反映とその結果が分かる。"""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -571,13 +738,42 @@ class Job:
         self.started = None
         self.finished = None
         self.logfile = None
+        self.fd = None  # この管理画面が反映を実行している間だけ、ロックのファイル記述子を持つ
 
     def log(self, s):
         with open(self.logfile, "a", encoding="utf-8") as f:
             f.write(s.rstrip("\n") + "\n")
 
+    def sync(self):
+        """自分が実行していないときは、記録とロックから状態を作る（self.lock の中で呼ぶ）。"""
+        if self.fd is not None:
+            return
+        run = read_run()
+        if not run:
+            return
+        self.started, self.finished = run.get("started"), run.get("finished")
+        self.logfile = Path(run["logfile"]) if run.get("logfile") else None
+        if run.get("result"):
+            self.state = run["result"]
+            return
+        fd = lock_apply()
+        if fd is None:
+            self.state = "running"  # 前の管理画面が始めた deploy.sh が続いている
+            return
+        try:
+            finish_run(run)  # 途中で止まった管理画面の反映。終了コードを確かめて記録する
+        finally:
+            os.close(fd)
+        self.state, self.finished = run["result"], run["finished"]
+
+    def busy(self):
+        with self.lock:
+            self.sync()
+            return self.state == "running"
+
     def snapshot(self, since):
         with self.lock:
+            self.sync()
             st = {"state": self.state, "started": self.started, "finished": self.finished,
                   "logfile": str(self.logfile) if self.logfile else None}
         lines = []
@@ -599,8 +795,7 @@ def run_step(title, cmd, env=None):
         return p.wait()
 
 
-def apply_worker(policies_at_start):
-    ok = False
+def apply_worker(run):
     try:
         with tempfile.TemporaryDirectory() as td:
             out = os.path.join(td, "gw-check.yaml")
@@ -623,47 +818,80 @@ def apply_worker(policies_at_start):
                     JOB.log(f"NG: {x}")
                 JOB.log("NG: 検査に通らないためデプロイしていません")
                 return
-            if pols != policies_at_start:
-                JOB.log("NG: 検査の途中で gateway.yaml.template が変わりました。もう一度反映してください")
+            if pols != run["policies"] or template_etag() != run["etag"]:
+                JOB.log("NG: 確認した後で gateway.yaml.template が変わりました。画面を読み込み直し、もう一度反映してください")
                 return
-            JOB.log("OK: 組み立てた gateway.yaml の policies を検査しました")
-        rc = run_step("./scripts/deploy.sh", ["./scripts/deploy.sh"])
-        if rc != 0:
-            JOB.log(f"NG: deploy.sh が終了コード {rc} で止まりました。ログを確認して直し、もう一度反映してください")
-            return
-        st = load_state()
-        st["deployed_policies"] = policies_at_start
-        st["deployed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        save_state(st)
-        JOB.log("OK: 反映が終わりました。利用者には次のトークン更新（最大1時間）で届きます")
-        ok = True
+            JOB.log("OK: 組み立てた gateway.yaml の policies を検査しました（確認画面の内容と同じです）")
+        run["phase"] = "deploy"
+        write_run(run)
+        try:
+            APPLY_RC.unlink()
+        except FileNotFoundError:
+            pass
+        # ロックは deploy.sh を包む bash に渡す。管理画面が止まっても、deploy.sh が終わるまで二重に反映させない。
+        # deploy.sh 自身には渡さない（残り続ける子プロセスがロックを持ち続けないように）
+        fd = JOB.fd
+        JOB.log("$ ./scripts/deploy.sh")
+        with open(JOB.logfile, "a", encoding="utf-8") as outf:
+            p = subprocess.Popen(["bash", "-c", f'./scripts/deploy.sh {fd}>&-; rc=$?; echo "$rc" > "$APPLY_RC"; exit "$rc"'],
+                                 cwd=str(GATEWAY_DIR), env=dict(os.environ, APPLY_RC=str(APPLY_RC)),
+                                 stdout=outf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 start_new_session=True, pass_fds=(fd,))
+            p.wait()
     except Exception as e:  # noqa: BLE001
         JOB.log(f"NG: 予期しないエラー: {e}")
     finally:
         with JOB.lock:
-            JOB.state = "ok" if ok else "ng"
-            JOB.finished = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        audit("apply", "deploy.sh", ok, {"log": str(JOB.logfile)})
+            try:
+                if run.get("phase") == "deploy":
+                    finish_run(run)
+                else:
+                    run["result"], run["finished"] = "ng", now_iso()
+                    write_run(run)
+                    audit("apply", "deploy.sh", False, {"log": run["logfile"], "phase": "check"})
+            finally:
+                JOB.state = run.get("result") or "ng"
+                JOB.finished = run.get("finished") or now_iso()
+                os.close(JOB.fd)
+                JOB.fd = None
 
 
-def start_apply():
-    _, doc = read_template()
-    pols = (doc.get("managed") or {}).get("policies") or []
-    ng, _ = validate_policies(pols, [m["id"] for m in catalog(doc)])
-    if ng:
-        raise Fail("テンプレートの policies に問題があるため反映できません: " + " / ".join(ng))
+def start_apply(b):
+    """確認画面で見た内容（テンプレートの etag と反映先）のまま反映する。違っていれば始めない。"""
+    etag, seen = b.get("etag"), b.get("target")
+    if not isinstance(seen, dict):
+        seen = {}
     if not (GATEWAY_DIR / "scripts" / "deploy.sh").exists():
         raise Fail(f"{GATEWAY_DIR}/scripts/deploy.sh がありません", 500)
-    (DATA / "logs").mkdir(parents=True, exist_ok=True)
-    with JOB.lock:
-        if JOB.state == "running":
-            raise Fail("反映（deploy.sh）を実行中です。終わるまで待ってください", 409)
-        JOB.state = "running"
-        JOB.started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        JOB.finished = None
-        JOB.logfile = DATA / "logs" / f"deploy-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
-    audit("apply.start", "deploy.sh", True)
-    threading.Thread(target=apply_worker, args=(pols,), daemon=True).start()
+    with LOCK:
+        text, doc = read_template()
+        if not isinstance(etag, str) or hashlib.sha256(text.encode()).hexdigest() != etag:
+            raise Fail("確認画面を開いた後で、保存済みのモデル設定が変わりました。画面を読み込み直し、内容を確かめてから反映してください", 409)
+        pols = (doc.get("managed") or {}).get("policies") or []
+        ng, _ = validate_policies(pols, [m["id"] for m in catalog(doc)])
+        if ng:
+            raise Fail("テンプレートの policies に問題があるため反映できません: " + " / ".join(ng))
+        t = deploy_target()
+        if t["problems"]:
+            raise Fail("反映先が画面の接続先と一致しないため、反映しません: " + " / ".join(t["problems"]), 409)
+        if any(seen.get(k) != t[k] for k in TARGET_KEYS):
+            raise Fail("確認画面を開いた後で反映先が変わりました。画面を読み込み直し、反映先を確かめてください", 409)
+        with JOB.lock:
+            JOB.sync()
+            if JOB.state == "running":
+                raise Fail("反映（deploy.sh）を実行中です。終わるまで待ってください", 409)
+            fd = lock_apply()
+            if fd is None:
+                raise Fail("別の管理画面から反映（deploy.sh）を実行中です。終わるまで待ってください", 409)
+            (DATA / "logs").mkdir(parents=True, exist_ok=True)
+            logfile = DATA / "logs" / f"deploy-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+            run = {"started": now_iso(), "finished": None, "result": None, "phase": "check", "logfile": str(logfile),
+                   "etag": etag, "policies": pols, "target": {k: t[k] for k in TARGET_KEYS}}
+            write_run(run)
+            JOB.fd, JOB.state, JOB.started, JOB.finished, JOB.logfile = fd, "running", run["started"], None, logfile
+    JOB.log(f"反映先: {t['dir']}（AWS アカウント {t['account']}、{t['hostname']}、ユーザープール {t['pool']}、リージョン {t['region']}）")
+    audit("apply.start", "deploy.sh", True, {"target": run["target"], "etag": etag})
+    threading.Thread(target=apply_worker, args=(run,), daemon=True).start()
 
 
 # ---------------------------------------------------------------- API の処理
@@ -759,6 +987,8 @@ def api_create_tag(b):
         tags = list_tags()
         if name in {g["name"] for g in list_groups(include_tags=True)}:
             raise Fail(f"ID {name[len(TAG_PREFIX):]} はすでに使われています")
+        if name in tag_archive():
+            raise Fail(f"ID {name[len(TAG_PREFIX):]} は削除した部署で使っていたため使えません（過去の利用額の集計が混ざるため）。別の ID にしてください")
         if label in {t["label"] for t in tags}:
             raise Fail(f"表示名「{label}」はすでにあります")
         parent = b.get("parent") or None
@@ -805,8 +1035,12 @@ def api_delete_tag(name):
         members = cognito("list-users-in-group", "--group-name", name).get("Users", [])
         if members:
             raise Fail(f"{t['label']} には {len(members)} 人が所属しています。先にユーザーの所属を変更してください")
+        # 過去の利用額を部署ごとに集計するとき、削除した部署がどの部署の下にあったか分かるように残す
+        st = load_state()
+        st.setdefault("tag_archive", {})[name] = {"label": t["label"], "parent": t["parent"], "deleted": now_iso()}
+        save_state(st)
         cognito("delete-group", "--group-name", name)
-        audit("tag.delete", name, True, {"label": t["label"]})
+        audit("tag.delete", name, True, {"label": t["label"], "parent": t["parent"]})
         try:
             for l in all_limits():
                 if (l.get("scope") or {}).get("rbac_group_id") == name:
@@ -817,26 +1051,62 @@ def api_delete_tag(name):
     return {"ok": True, "warn": warn}
 
 
+def user_group_names(username):
+    return [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", username).get("Groups", [])]
+
+
+def change_groups(username, email, want, cur, kind):
+    """cur（今のグループ）を want にする。先に足りないものをすべて追加し、成功してから外す。
+    追加に失敗したら、追加した分を戻して元の所属のまま止める。失敗の説明をリストで返す。"""
+    add = [g for g in want if g not in cur]
+    remove = [g for g in cur if g not in want]
+    added = []
+    for g in add:
+        try:
+            cognito("admin-add-user-to-group", "--username", username, "--group-name", g)
+            audit(f"user.{kind}.add", email, True, g)
+            added.append(g)
+        except Fail as e:
+            audit(f"user.{kind}.add", email, False, f"{g}: {e}")
+            errs = [f"{g} への追加に失敗しました（{e}）"]
+            for x in reversed(added):
+                try:
+                    cognito("admin-remove-user-from-group", "--username", username, "--group-name", x)
+                    audit(f"user.{kind}.rollback", email, True, x)
+                except Fail as e2:
+                    audit(f"user.{kind}.rollback", email, False, f"{x}: {e2}")
+                    errs.append(f"追加した {x} を元に戻せませんでした（{e2}）")
+            return errs
+    errs = []
+    for g in remove:
+        try:
+            cognito("admin-remove-user-from-group", "--username", username, "--group-name", g)
+            audit(f"user.{kind}.remove", email, True, g)
+        except Fail as e:
+            audit(f"user.{kind}.remove", email, False, f"{g}: {e}")
+            errs.append(f"{g} から外せませんでした（{e}）")
+    return errs
+
+
+def verify_groups(username, want, pick):
+    """変更後の実際の所属を読み直し、want と同じか確かめる。違えば説明を返す。"""
+    try:
+        now = [g for g in user_group_names(username) if pick(g)]
+    except Fail as e:
+        return f"変更後の所属を確かめられませんでした（{e}）"
+    if sorted(now) == sorted(want):
+        return None
+    return "今の所属: " + (", ".join(sorted(now)) or "なし")
+
+
 def set_user_tag(username, email, tag, tags, cur_groups):
     """所属を tag（None なら所属なし）にする。上の部署すべてにも入れる。失敗はリストで返す。"""
     want = tag_chain(tag, tags) if tag else []
-    errs = []
-    for g in want:
-        if g not in cur_groups:
-            try:
-                cognito("admin-add-user-to-group", "--username", username, "--group-name", g)
-                audit("user.tag.add", email, True, g)
-            except Fail as e:
-                audit("user.tag.add", email, False, f"{g}: {e}")
-                errs.append(str(e))
-    for g in cur_groups:
-        if is_tag(g) and g not in want:
-            try:
-                cognito("admin-remove-user-from-group", "--username", username, "--group-name", g)
-                audit("user.tag.remove", email, True, g)
-            except Fail as e:
-                audit("user.tag.remove", email, False, f"{g}: {e}")
-                errs.append(str(e))
+    cur = [g for g in cur_groups if is_tag(g)]
+    errs = change_groups(username, email, want, cur, "tag")
+    bad = verify_groups(username, want, is_tag)
+    if bad:
+        errs.append(bad)
     return errs
 
 
@@ -853,10 +1123,11 @@ def api_set_user_tag(username, b):
     with LOCK:
         u = find_user(username)
         tags = list_tags()
-        cur = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", u["username"]).get("Groups", [])]
-        errs = set_user_tag(u["username"], u["email"], tag, tags, cur)
+        if tag:
+            tag_chain(tag, tags)  # ない部署なら、何も変える前に止める
+        errs = set_user_tag(u["username"], u["email"], tag, tags, user_group_names(u["username"]))
         if errs:
-            raise Fail("所属の変更に一部失敗しました: " + " / ".join(errs), 502)
+            raise Fail("所属の変更に失敗しました: " + " / ".join(errs), 502)
     return {"ok": True}
 
 
@@ -912,31 +1183,22 @@ def api_set_groups(username, b):
         bad = [g for g in groups if g not in known]
         if bad:
             raise Fail(f"Cognito にないグループです: {', '.join(bad)}")
-        cur_all = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", u["username"]).get("Groups", [])]
+        cur_all = user_group_names(u["username"])
         cur = [g for g in cur_all if not is_tag(g)]  # 部署タグは所属の変更で扱う
-        errs = []
-        for g in groups:
-            if g not in cur:
-                try:
-                    cognito("admin-add-user-to-group", "--username", u["username"], "--group-name", g)
-                    audit("user.group.add", u["email"], True, g)
-                except Fail as e:
-                    audit("user.group.add", u["email"], False, f"{g}: {e}")
-                    errs.append(str(e))
-        for g in cur:
-            if g not in groups:
-                try:
-                    cognito("admin-remove-user-from-group", "--username", u["username"], "--group-name", g)
-                    audit("user.group.remove", u["email"], True, g)
-                except Fail as e:
-                    audit("user.group.remove", u["email"], False, f"{g}: {e}")
-                    errs.append(str(e))
+        tag = check_tag_arg(b.get("tag")) if "tag" in b else None
+        tags = list_tags()
+        if tag:
+            tag_chain(tag, tags)  # ない部署なら、何も変える前に止める
+        errs = change_groups(u["username"], u["email"], groups, cur, "group")
+        bad = verify_groups(u["username"], groups, lambda g: not is_tag(g))
+        if bad:
+            errs.append(bad)
         if errs:
-            raise Fail("一部のグループ変更に失敗しました: " + " / ".join(errs), 502)
+            raise Fail("グループの変更に失敗しました。所属（部署）は変えていません: " + " / ".join(errs), 502)
         if "tag" in b:
-            errs = set_user_tag(u["username"], u["email"], check_tag_arg(b.get("tag")), list_tags(), cur_all)
+            errs = set_user_tag(u["username"], u["email"], tag, tags, cur_all)
             if errs:
-                raise Fail("グループは変更しましたが、所属の変更に一部失敗しました: " + " / ".join(errs), 502)
+                raise Fail("グループは変更しましたが、所属（部署）の変更に失敗しました: " + " / ".join(errs), 502)
     return {"ok": True}
 
 
@@ -1035,6 +1297,15 @@ def api_delete_group(name):
             raise Fail(f"{name} はモデル設定（{', '.join(map(str, refs))}番目のポリシー）で使われています。先にモデルの画面で外して反映してください")
         if name in st["adminGroups"]:
             raise Fail(f"{name} は gateway.yaml.template の admin.admin_groups で使われているため削除できません")
+        # 保存済みのテンプレートから外しても、反映するまでは稼働中のゲートウェイに古い設定が残る。
+        # その間に削除して同じ名前で作り直すと、古いモデル設定が効いてしまうため止める
+        if st["deployed"] is not None:
+            live = [i + 1 for i, p in enumerate(st["deployed"]) if name in policy_groups(p)]
+            if live:
+                raise Fail(f"{name} は反映済みのモデル設定（{', '.join(map(str, live))}番目のポリシー）でまだ使われています。"
+                           "モデルの画面で外したあと「反映」を実行してから削除してください")
+        else:
+            warn.append("この管理画面から反映した記録がないため、稼働中のゲートウェイの設定にこのグループが残っていないかは確かめていません")
         cognito("delete-group", "--group-name", name)
         audit("group.delete", name, True)
         try:
@@ -1129,7 +1400,10 @@ def api_report(q):
                     "group": g.get("rbac_group_id"), "cents": float(r["cost"]["amount"])})
     out.sort(key=lambda x: -x["cents"])
     tags = list_tags() if by == "rbac_group_id" else []
-    return {"rows": out, "refreshed": refreshed, "tags": tags}
+    archived = [{"name": k, "label": v.get("label") or k, "parent": v.get("parent"), "deleted": v.get("deleted")}
+                for k, v in tag_archive().items()] if by == "rbac_group_id" else []
+    return {"rows": out, "refreshed": refreshed, "tags": tags, "archivedTags": archived,
+            "start": str(s), "end": str(e), "by": by}
 
 
 def api_status():
@@ -1260,6 +1534,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_report(q)
             if seg == ["apply"]:
                 return JOB.snapshot(int((q.get("since") or ["0"])[0] or 0))
+            if seg == ["apply", "target"]:
+                return deploy_target()
         if method == "POST":
             if seg == ["users"]:
                 return api_create_user(b)
@@ -1280,7 +1556,7 @@ class Handler(BaseHTTPRequestHandler):
             if seg == ["limits"]:
                 return api_set_limit(b)
             if seg == ["apply"]:
-                start_apply()
+                start_apply(b)
                 return {"ok": True}
         if method == "DELETE":
             if len(seg) == 2 and seg[0] == "users":
@@ -1308,25 +1584,33 @@ def main():
     if missing:
         sys.exit("NG: 次の値が分かりません: " + ", ".join(missing) +
                  f"\n  AWS_REGION を設定し、GATEWAY_DIR（今: {GATEWAY_DIR}）の .env を読めるようにするか、POOL_ID と GW を設定してください")
+    bad = check_gw_url(GW)
+    if bad:
+        sys.exit(f"NG: {bad}")
     if not TEMPLATE.exists():
         sys.exit(f"NG: {TEMPLATE} がありません。GATEWAY_DIR を設定してください")
+    global ACCOUNT
     try:
-        aws("sts", "get-caller-identity")
+        ACCOUNT = str(aws("sts", "get-caller-identity").get("Account") or "")
         load_admin_key()
     except Fail as e:
         sys.exit(f"NG: {e}\n  aws sso login と AWS_PROFILE を確認してください")
     DATA.mkdir(parents=True, exist_ok=True)
     os.chmod(DATA, 0o700)
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"ユーザープール: {POOL_ID}  ゲートウェイ: {GW}  リージョン: {REGION}")
+    print(f"AWS アカウント: {ACCOUNT}  ユーザープール: {POOL_ID}  ゲートウェイ: {GW}  リージョン: {REGION}")
     print(f"テンプレート: {TEMPLATE}")
+    for p in deploy_target()["problems"]:
+        print(f"注意: {p}。このままでは「反映」を実行できません")
+    if JOB.busy():
+        print(f"注意: 前に始めた反映（deploy.sh）が続いています。画面の「反映」で進み具合を確認できます（ログ: {JOB.logfile}）")
     print("管理画面を開く URL（このターミナルを閉じると止まります。URL は他人に渡さない）:")
     print(f"  http://127.0.0.1:{PORT}/?t={TOKEN}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         if JOB.state == "running":
-            print("注意: deploy.sh は実行中のまま残ります（ログ: %s）" % JOB.logfile)
+            print("注意: deploy.sh は実行中のまま残ります（ログ: %s）。管理画面をもう一度起動すると、続きと結果を確認できます" % JOB.logfile)
         print("終了しました")
 
 

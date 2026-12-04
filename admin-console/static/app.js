@@ -61,14 +61,15 @@ function fieldError(input, msg) {
   input.focus();
 }
 
-// 確認ダイアログ。requireText を渡すと、その文字列を入力するまで OK を押せない
-function confirmDlg(title, body, okLabel = "OK", { danger = false, requireText = null } = {}) {
+// 確認ダイアログ。requireText を渡すと、その文字列を入力するまで OK を押せない。notice は知らせるだけ（やめるを出さない）
+function confirmDlg(title, body, okLabel = "OK", { danger = false, requireText = null, notice = false } = {}) {
   const d = $("#dlg");
   $("#dlgTitle").textContent = title;
   const b = $("#dlgBody");
   b.replaceChildren(typeof body === "string" ? h("p", {}, body) : body);
   const ok = $("#dlgOk");
   ok.textContent = okLabel; ok.className = danger ? "danger" : ""; ok.disabled = false;
+  $("#dlgCancel").hidden = notice;
   if (requireText) {
     const inp = h("input", { autocomplete: "off", "aria-describedby": "dlgReqHint", spellcheck: "false" });
     const hint = h("span", { id: "dlgReqHint", class: "muted small" }, `確認のため ${requireText} と入力します`);
@@ -248,7 +249,7 @@ function drawUsers() {
   let rows = S.users.users.filter((u) => !f || (u.email || "").toLowerCase().includes(f) || u.groups.some((g) => g.toLowerCase().includes(f))
     || (userTag(u) && tagLabel(userTag(u)).toLowerCase().includes(f)));
   if (S.userSort) {
-    const sp = (u) => Number(u.usage[S.userSort] ? u.usage[S.userSort].spend : 0);
+    const sp = (u) => u.usage[S.userSort] ? Number(u.usage[S.userSort].spend) : -1;  // 未取得は最後
     rows = [...rows].sort((a, b) => sp(b) - sp(a));
   }
   for (const th of $$("#userTable th[aria-sort]")) th.setAttribute("aria-sort", $("button", th).dataset.sort === S.userSort ? "descending" : "none");
@@ -265,7 +266,8 @@ function drawUsers() {
       h("td", {}, h("span", { class: "tag " + (u.enabled ? (status === "招待中" ? "wait" : "on") : "offtag") }, status)),
       h("td", {}, u.groups.length ? u.groups.flatMap((g, i) => [i ? ", " : "", ...groupLabel(g)]) : h("span", { class: "muted" }, "なし（基本ポリシー）")),
       h("td", {}, userTag(u) ? tagLabel(userTag(u)) : h("span", { class: "muted" }, "なし")),
-      ...PERIODS.map((p) => h("td", { class: "num" }, usd(u.usage[p] ? u.usage[p].spend : 0))),
+      // ゲートウェイから値を受け取れなかった人は $0.00 ではなく「未取得」と出す
+      ...PERIODS.map((p) => h("td", { class: "num" }, u.usage[p] ? usd(u.usage[p].spend) : h("span", { class: "muted", title: "ゲートウェイから利用額を受け取れませんでした。再読み込みしてください" }, "未取得"))),
       h("td", { class: "small" }, PERIODS.map((p) => effLimitText(u.usage[p])).join(" ／ ")),
       h("td", { class: "actions" },
         h("button", { class: "ghost", type: "button", "aria-label": `${who} のグループと所属を変更`, onclick: () => editUserGroups(u) }, "変更"),
@@ -365,7 +367,8 @@ async function renderGroups() {
       return l ? limitText(l.amount) : "—";
     }).join(" ／ ");
     const usedIn = pol.policies.some((p) => p.groups.includes(gr.name));
-    const block = gr.members > 0 ? `所属 ${gr.members} 人` : usedIn ? "モデル設定で使用中" : adminGroups().has(gr.name) ? "管理者グループ" : null;
+    const live = (pol.deployedGroups || []).includes(gr.name);
+    const block = gr.members > 0 ? `所属 ${gr.members} 人` : usedIn ? "モデル設定で使用中" : live ? "反映済みの設定に残っています（反映すると消せます）" : adminGroups().has(gr.name) ? "管理者グループ" : null;
     return h("tr", {},
       h("td", { class: "strong" }, ...groupLabel(gr.name)), h("td", {}, gr.description), h("td", { class: "num" }, gr.members),
       h("td", {}, mm.models.map(modelLabel).join(", "), mm.via ? h("span", { class: "muted small" }, `（${mm.via}）`) : ""),
@@ -665,40 +668,86 @@ async function renderReport() {
   if (!S.reportDone) { S.reportDone = true; await runReport(); }
 }
 
-let lastReport = null;
+// 表示中の集計結果。送信した時点の期間・集計単位を持ち、画面の表示と CSV は必ずこれを使う
+let lastReport = null, reportSeq = 0;
+// 部署ごとの集計で、削除済みの部署も含めて「いちばん上からの段数」を出す。上の部署が分からなければ null
+function reportTagDepth(name, all) {
+  let n = 0;
+  const seen = new Set();
+  while (all.has(name)) {
+    if (seen.has(name)) return null;
+    seen.add(name);
+    const p = all.get(name).parent;
+    if (!p) return n;
+    name = p; n += 1;
+  }
+  return null;
+}
+function reportTagLabel(name, all) {
+  const path = [];
+  const seen = new Set();
+  while (all.has(name) && !seen.has(name)) { seen.add(name); path.unshift(all.get(name).label); name = all.get(name).parent; }
+  return path.join(" / ");
+}
+
 async function runReport(btn) {
   const f = $("#reportForm");
   fieldError(f.end, null);
   if (!f.start.value || !f.end.value) { fieldError(f.end, "開始日と終了日を入れます"); return; }
   if (f.end.value < f.start.value) { fieldError(f.end, "終了日は開始日と同じか後にします"); return; }
-  const endEx = addDays(f.end.value, 1);
-  if ((new Date(endEx) - new Date(f.start.value)) / 86400000 > 31) { fieldError(f.end, "一度に集計できるのは31日までです"); return; }
+  // 送信した時点の値で固定する（待っている間にフォームを変えても、結果と期間・CSV 名がずれないように）
+  const sel = { start: f.start.value, end: f.end.value, endEx: addDays(f.end.value, 1), mode: f.by.value };
+  if ((new Date(sel.endEx) - new Date(sel.start)) / 86400000 > 31) { fieldError(f.end, "一度に集計できるのは31日までです"); return; }
+  const seq = ++reportSeq;
+  // 集計中・失敗時は、前の結果の CSV を出せないようにする
+  lastReport = null;
+  $("#csv").disabled = true;
+  $("#reportInfo").textContent = `${sel.start} 〜 ${sel.end} を集計しています…`;
   await guard(btn, async () => {
     loadingRow($("#reportRows"), 3);
-    const mode = f.by.value;
-    const q = new URLSearchParams({ by: mode === "actor" ? "actor" : "rbac_group_id", start: f.start.value, end: endEx });
-    const r = await api("GET", "report?" + q);
-    const byUser = mode === "actor";
+    $("#reportFoot").replaceChildren();
+    const byUser = sel.mode === "actor";
+    const q = new URLSearchParams({ by: byUser ? "actor" : "rbac_group_id", start: sel.start, end: sel.endEx });
+    let r;
+    try { r = await api("GET", "report?" + q); } catch (e) {
+      if (seq !== reportSeq) return;  // あとから送った集計がある
+      $("#reportRows").replaceChildren(); $("#reportInfo").textContent = `${sel.start} 〜 ${sel.end} の集計に失敗しました。`;
+      throw e;
+    }
+    if (seq !== reportSeq) return;  // あとから送った集計がある。古い結果は表示しない
+    if (r.start !== sel.start || r.end !== sel.endEx) throw new Error("集計結果の期間が送信した期間と違います。もう一度集計してください");
+    const notes = [];
+    let counted = r.rows;
     if (!byUser) {
       setTags(r.tags);
-      r.rows = r.rows.filter((x) => mode === "tag" ? isTag(x.group) : !isTag(x.group));
-      if (mode === "tag") {
+      r.rows = r.rows.filter((x) => sel.mode === "tag" ? isTag(x.group) : !isTag(x.group));
+      counted = r.rows;
+      if (sel.mode === "tag") {
+        // 削除済みの部署も、削除したときに残した上の部署をたどって段数を出す
+        const all = new Map([...(r.archivedTags || []).map((t) => [t.name, { ...t, deleted: true }]), ...r.tags.map((t) => [t.name, t])]);
         const order = new Map(tagTree().map((t, i) => [t.name, i]));
-        r.rows = r.rows.map((x) => ({ ...x, label: TAGS.has(x.group) ? tagLabel(x.group) : `${x.group}（削除済み）` }))
-          .sort((a, b) => (order.get(a.group) ?? 1e9) - (order.get(b.group) ?? 1e9));
+        r.rows = r.rows.map((x) => {
+          const t = all.get(x.group);
+          const depth = reportTagDepth(x.group, all);
+          const label = t ? reportTagLabel(x.group, all) + (t.deleted ? "（削除済み）" : "") : `${x.group}（削除済み・上の部署不明）`;
+          return { ...x, label, depth };
+        }).sort((a, b) => (order.get(a.group) ?? 1e9) - (order.get(b.group) ?? 1e9) || a.label.localeCompare(b.label, "ja"));
+        // いちばん上の部署の行だけを足す（下の部署の分は上の部署に含まれているため）
+        counted = r.rows.filter((x) => x.depth === 0);
+        const unknown = r.rows.filter((x) => x.depth === null);
+        if (unknown.length) notes.push(`上の部署が分からない削除済みの部署（${unknown.map((x) => x.group).join(", ")}）は合計に入れていません。その部署がいちばん上の部署だった場合、合計は実際より少なくなります。`);
       }
     }
-    lastReport = { ...r, byUser, mode, start: f.start.value, end: f.end.value };
+    lastReport = { ...r, byUser, mode: sel.mode, start: sel.start, end: sel.end };
+    const mode = sel.mode;
     $("#reportHead").replaceChildren(h("tr", {}, byUser ? [h("th", { scope: "col" }, "メールアドレス"), h("th", { scope: "col" }, "名前")] : [h("th", { scope: "col" }, mode === "tag" ? "部署" : "グループ")], h("th", { scope: "col", class: "num" }, "利用額")));
-    // 部署ごとは、いちばん上の部署の行だけを足す（下の部署の分は上の部署に含まれているため）
-    const counted = mode === "tag" ? r.rows.filter((x) => !TAGS.has(x.group) || tagDepth(x.group) === 0) : r.rows;
     const total = counted.reduce((a, x) => a + x.cents, 0);
     $("#reportRows").replaceChildren(...(r.rows.length ? r.rows.map((x) => h("tr", {},
       byUser ? [h("td", {}, x.email || x.user), h("td", {}, x.name || "")] : [h("td", {}, x.label || x.group || "グループの記録なし")],
       h("td", { class: "num" }, usd(x.cents)))) : [h("tr", {}, h("td", { colspan: 3, class: "empty" }, "この期間の利用はありません。"))]));
     const totalLabel = byUser ? "合計" : mode === "tag" ? "合計（いちばん上の部署の行の合計。下の部署の分は上の部署に含まれます）" : "合計（複数所属の人は重複して数えます）";
     $("#reportFoot").replaceChildren(h("tr", {}, h("th", { scope: "row", colspan: byUser ? 2 : 1 }, totalLabel), h("td", { class: "num total" }, usd(total))));
-    $("#reportInfo").textContent = `${f.start.value} 〜 ${f.end.value}（UTC の日） ・ ${r.rows.length} 行 ・ 集計時刻 ${fmtTime(r.refreshed)}`;
+    $("#reportInfo").textContent = `${sel.start} 〜 ${sel.end}（UTC の日） ・ ${r.rows.length} 行 ・ 集計時刻 ${fmtTime(r.refreshed)}${notes.length ? " ・ " + notes.join(" ") : ""}`;
     $("#csv").disabled = false;
   });
 }
@@ -867,21 +916,34 @@ async function pollApply() {
 }
 
 $("#applyBtn").addEventListener("click", async (e) => {
-  const st = S.status || {};
-  const cur = S.policies.policies;
-  const body = h("div", {},
-    h("dl", { class: "target" },
-      h("dt", {}, "接続先"), h("dd", {}, st.gw || "—"),
-      h("dt", {}, "ユーザープール"), h("dd", {}, st.pool || "—"),
-      h("dt", {}, "リージョン"), h("dd", {}, st.region || "—")),
-    h("p", {}, "次のモデル設定を、このゲートウェイの利用者全員に反映します。deploy.sh に10〜15分かかります。"),
-    h("ol", { class: "policies" }, ...cur.map((p) => h("li", {}, policyLine(p)))));
+  const btn = e.currentTarget;
+  // 確認画面に出すのは、deploy.sh が実際に使う反映先（GATEWAY_DIR の .env と今の AWS アカウント）
+  const t = await guard(btn, () => api("GET", "apply/target"));
+  if (!t) return;
+  const pol = S.policies;
+  const target = h("dl", { class: "target" },
+    h("dt", {}, "AWS アカウント"), h("dd", {}, t.account || "—"),
+    h("dt", {}, "ホスト名"), h("dd", {}, t.hostname || "—"),
+    h("dt", {}, "ユーザープール"), h("dd", {}, t.pool || "—"),
+    h("dt", {}, "リージョン"), h("dd", {}, t.region || "—"),
+    h("dt", {}, "GATEWAY_DIR"), h("dd", {}, t.dir));
+  if (t.problems.length) {
+    await confirmDlg("反映できません", h("div", {},
+      h("p", {}, "deploy.sh の反映先が、この画面の接続先と一致しません。管理画面の起動時の設定（GW・POOL_ID・AWS_REGION・GATEWAY_DIR・AWS_PROFILE）を確かめてください。"),
+      h("ul", {}, ...t.problems.map((x) => h("li", { class: "err" }, x))), target), "閉じる", { notice: true });
+    return;
+  }
+  const body = h("div", {}, target,
+    h("p", {}, "次のモデル設定を、このゲートウェイの利用者全員に反映します。deploy.sh に10〜15分かかります。反映が終わるまで、モデル設定は保存できません。"),
+    h("ol", { class: "policies" }, ...pol.policies.map((p) => h("li", {}, policyLine(p)))));
   if (!(await confirmDlg("反映する", body, "反映する"))) return;
-  await guard(e.currentTarget, async () => {
-    await api("POST", "apply");
+  await guard(btn, async () => {
+    // 確認画面で見たテンプレート（etag）と反映先をそのまま送る。サーバーで違っていれば始めない
+    await api("POST", "apply", { etag: pol.etag, target: { dir: t.dir, account: t.account, hostname: t.hostname, pool: t.pool, region: t.region } });
     applyNext = 0; $("#applyLog").textContent = "";
     await pollApply();
-  });
+  }).catch(() => {});
+  if (!S.apply || S.apply.state !== "running") { await loadPolicies().catch(() => {}); drawApplyDiff(); }
 });
 
 // ---------------------------------------------------------------- 起動
