@@ -122,9 +122,58 @@ def attr(user, name):
     return None
 
 
-def list_groups():
+def list_groups(include_tags=False):
+    """Cognito のグループ。既定では部署タグ（tag- で始まるもの）を除く。"""
     gs = cognito("list-groups").get("Groups", [])
-    return [{"name": g["GroupName"], "description": g.get("Description") or ""} for g in gs]
+    out = [{"name": g["GroupName"], "description": g.get("Description") or ""} for g in gs]
+    return out if include_tags else [g for g in out if not is_tag(g["name"])]
+
+
+# ---------------------------------------------------------------- 部署タグ
+# 部署（部・課・係など）は Cognito のグループ「tag-<ID>」として作る。トークンの cognito:groups に入るので、
+# ゲートウェイの「グループの上限（1人あたり）」と「グループ別の利用額」がそのまま使える。
+# 部署は何段でも入れ子にできる。表示名・上の部署・月の目安額は、グループの説明（Description）に JSON で持つ。
+# 人をある部署に入れるときは、その上の部署すべてにも入れる（上の部署の金額に下の部署の分が入る）。
+TAG_PREFIX = "tag-"
+TAG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+
+
+def is_tag(name):
+    return isinstance(name, str) and name.startswith(TAG_PREFIX)
+
+
+def tag_meta(g):
+    try:
+        m = json.loads(g.get("description") or "")
+        if not isinstance(m, dict):
+            raise ValueError
+    except ValueError:
+        m = {}
+    budget = m.get("budget")
+    parent = m.get("parent")
+    return {"name": g["name"], "label": str(m.get("label") or g["name"][len(TAG_PREFIX):]),
+            "parent": parent if is_tag(parent) and parent != g["name"] else None,
+            "budget": budget if isinstance(budget, str) and budget.isdigit() else None}
+
+
+def tag_desc(t):
+    return json.dumps({"label": t["label"], "parent": t["parent"], "budget": t["budget"]}, ensure_ascii=False)
+
+
+def list_tags():
+    return [tag_meta(g) for g in list_groups(include_tags=True) if is_tag(g["name"])]
+
+
+def tag_chain(name, tags):
+    """その部署と、上の部署すべて（近い順）。"""
+    by = {t["name"]: t for t in tags}
+    if name not in by:
+        raise Fail(f"部署 {name} がありません")
+    out = []
+    while name in by and name not in out:  # 説明を手で書き換えて輪になっていても止まる
+        out.append(name)
+        name = by[name]["parent"]
+    return out
 
 
 def list_users():
@@ -139,13 +188,17 @@ def list_users():
 
 
 def users_with_groups():
+    """ユーザーと所属。u["groups"] は権限グループ、u["tags"] は部署タグ。"""
     users = list_users()
-    groups = list_groups()
+    groups = list_groups(include_tags=True)
+    for u in users.values():
+        u["tags"] = []
     for g in groups:
+        key = "tags" if is_tag(g["name"]) else "groups"
         for u in cognito("list-users-in-group", "--group-name", g["name"], timeout=120).get("Users", []):
             if u["Username"] in users:
-                users[u["Username"]]["groups"].append(g["name"])
-    return list(users.values()), groups
+                users[u["Username"]][key].append(g["name"])
+    return list(users.values()), [g for g in groups if not is_tag(g["name"])]
 
 
 def find_user(username):
@@ -636,24 +689,175 @@ def api_overview():
     for u in users:
         u["usage"] = by.get(u["sub"], {})
     users.sort(key=lambda u: (u["email"] or u["username"]).lower())
-    return {"users": users, "groups": groups}
+    return {"users": users, "groups": groups, "tags": list_tags()}
 
 
-def api_groups():
-    groups = list_groups()
-    users, _ = users_with_groups()
-    for g in groups:
-        g["members"] = sum(1 for u in users if g["name"] in u["groups"])
-    ps = period_starts()
+def group_usage():
+    """グループ（部署タグを含む）ごとの今日・今週・今月の利用額（セント）。"""
     usage = {}
-    for per, (s, e) in ps.items():
+    for per, (s, e) in period_starts().items():
         rows, _ = cost_report(s, e, "rbac_group_id")
         for r in rows:
             gid = (r.get("group") or {}).get("rbac_group_id") or ""
             usage.setdefault(gid, {})[per] = usage.get(gid, {}).get(per, 0) + float(r["cost"]["amount"])
+    return usage
+
+
+def api_groups():
+    users, groups = users_with_groups()
+    for g in groups:
+        g["members"] = sum(1 for u in users if g["name"] in u["groups"])
+    usage = group_usage()
     for g in groups:
         g["usage"] = usage.get(g["name"], {})
     return {"groups": groups, "ungrouped": usage.get("", {})}
+
+
+def api_tags():
+    users, _ = users_with_groups()
+    tags = list_tags()
+    usage = group_usage()
+    names = {t["name"] for t in tags}
+    for t in tags:
+        mem = [u for u in users if t["name"] in u["tags"]]
+        t["members"] = len(mem)
+        # 直属 = その部署にいて、すぐ下のどの部署にもいない人（下の部署の人は上の部署すべてに入っている）
+        kids = {c["name"] for c in tags if c["parent"] == t["name"]}
+        t["direct"] = sum(1 for u in mem if not kids & set(u["tags"]))
+        t["children"] = sorted(kids)
+        t["usage"] = usage.get(t["name"], {})
+    untagged = sum(1 for u in users if not names & set(u["tags"]))
+    return {"tags": tags, "untagged": untagged, "users": len(users)}
+
+
+def check_tag_id(tid):
+    if not isinstance(tid, str) or not TAG_ID_RE.match(tid):
+        raise Fail("ID は英小文字・数字・- の41文字以内で、英小文字か数字で始めます（例: sales, sales-1）")
+    return TAG_PREFIX + tid
+
+
+def check_label(b):
+    label = body_str(b, "label")
+    if len(label) > 60:
+        raise Fail("表示名は60文字以内にします")
+    return label
+
+
+def check_budget(v):
+    if v is None or v == "":
+        return None
+    if not isinstance(v, str) or not re.fullmatch(r"\d{1,12}", v):
+        raise Fail("目安額はセント単位の整数で指定します")
+    return v
+
+
+def api_create_tag(b):
+    name = check_tag_id(b.get("id"))
+    label = check_label(b)
+    budget = check_budget(b.get("budget"))
+    with LOCK:
+        tags = list_tags()
+        if name in {g["name"] for g in list_groups(include_tags=True)}:
+            raise Fail(f"ID {name[len(TAG_PREFIX):]} はすでに使われています")
+        if label in {t["label"] for t in tags}:
+            raise Fail(f"表示名「{label}」はすでにあります")
+        parent = b.get("parent") or None
+        if parent is not None and parent not in {t["name"] for t in tags}:
+            raise Fail("上の部署が見つかりません。画面を再読み込みしてください")
+        t = {"name": name, "label": label, "parent": parent, "budget": budget}
+        cognito("create-group", "--group-name", name, "--description", tag_desc(t))
+        audit("tag.create", name, True, {"label": label, "parent": parent})
+    return {"ok": True, "tag": t}
+
+
+def api_update_tag(name, b):
+    if not is_tag(name):
+        raise Fail("部署の指定が正しくありません")
+    with LOCK:
+        tags = {t["name"]: t for t in list_tags()}
+        if name not in tags:
+            raise Fail(f"部署 {name} がありません", 404)
+        t = dict(tags[name])
+        if "label" in b:
+            label = check_label(b)
+            if any(x["label"] == label and x["name"] != name for x in tags.values()):
+                raise Fail(f"表示名「{label}」はすでにあります")
+            t["label"] = label
+        if "budget" in b:
+            t["budget"] = check_budget(b.get("budget"))
+        cognito("update-group", "--group-name", name, "--description", tag_desc(t))
+        audit("tag.update", name, True, {"label": t["label"], "budget": t["budget"]})
+    return {"ok": True, "tag": t}
+
+
+def api_delete_tag(name):
+    if not is_tag(name):
+        raise Fail("部署の指定が正しくありません")
+    warn = []
+    with LOCK:
+        tags = list_tags()
+        t = next((x for x in tags if x["name"] == name), None)
+        if not t:
+            raise Fail(f"部署 {name} がありません", 404)
+        kids = [x["label"] for x in tags if x["parent"] == name]
+        if kids:
+            raise Fail(f"{t['label']} の下に部署（{', '.join(kids)}）があります。先に下の部署を削除してください")
+        members = cognito("list-users-in-group", "--group-name", name).get("Users", [])
+        if members:
+            raise Fail(f"{t['label']} には {len(members)} 人が所属しています。先にユーザーの所属を変更してください")
+        cognito("delete-group", "--group-name", name)
+        audit("tag.delete", name, True, {"label": t["label"]})
+        try:
+            for l in all_limits():
+                if (l.get("scope") or {}).get("rbac_group_id") == name:
+                    gw("DELETE", f"/v1/organizations/spend_limits/{l['id']}")
+                    audit("limit.delete", l["id"], True, {"reason": "tag deleted", "tag": name})
+        except Fail as e:
+            warn.append(f"部署は削除しましたが、上限の削除に失敗しました。上限の画面で消してください（{e}）")
+    return {"ok": True, "warn": warn}
+
+
+def set_user_tag(username, email, tag, tags, cur_groups):
+    """所属を tag（None なら所属なし）にする。上の部署すべてにも入れる。失敗はリストで返す。"""
+    want = tag_chain(tag, tags) if tag else []
+    errs = []
+    for g in want:
+        if g not in cur_groups:
+            try:
+                cognito("admin-add-user-to-group", "--username", username, "--group-name", g)
+                audit("user.tag.add", email, True, g)
+            except Fail as e:
+                audit("user.tag.add", email, False, f"{g}: {e}")
+                errs.append(str(e))
+    for g in cur_groups:
+        if is_tag(g) and g not in want:
+            try:
+                cognito("admin-remove-user-from-group", "--username", username, "--group-name", g)
+                audit("user.tag.remove", email, True, g)
+            except Fail as e:
+                audit("user.tag.remove", email, False, f"{g}: {e}")
+                errs.append(str(e))
+    return errs
+
+
+def check_tag_arg(v):
+    if v in (None, ""):
+        return None
+    if not is_tag(v):
+        raise Fail("所属の指定が正しくありません")
+    return v
+
+
+def api_set_user_tag(username, b):
+    tag = check_tag_arg(b.get("tag"))
+    with LOCK:
+        u = find_user(username)
+        tags = list_tags()
+        cur = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", u["username"]).get("Groups", [])]
+        errs = set_user_tag(u["username"], u["email"], tag, tags, cur)
+        if errs:
+            raise Fail("所属の変更に一部失敗しました: " + " / ".join(errs), 502)
+    return {"ok": True}
 
 
 def api_create_user(b):
@@ -661,8 +865,9 @@ def api_create_user(b):
     if not EMAIL_RE.match(email):
         raise Fail("メールアドレスの形式が正しくありません")
     groups = b.get("groups") or []
-    if not isinstance(groups, list) or not all(isinstance(g, str) and GROUP_RE.match(g) for g in groups):
+    if not isinstance(groups, list) or not all(isinstance(g, str) and GROUP_RE.match(g) and not is_tag(g) for g in groups):
         raise Fail("グループの指定が正しくありません")
+    tag = check_tag_arg(b.get("tag"))
     warn = []
     if ALLOWED_DOMAINS and email.split("@", 1)[1] not in ALLOWED_DOMAINS:
         raise Fail(f"{email.split('@', 1)[1]} は .env の ALLOWED_EMAIL_DOMAINS（{', '.join(ALLOWED_DOMAINS)}）にないため、登録してもログインできません")
@@ -671,6 +876,9 @@ def api_create_user(b):
         bad = [g for g in groups if g not in known]
         if bad:
             raise Fail(f"Cognito にないグループです: {', '.join(bad)}")
+        tags = list_tags()
+        if tag:
+            tag_chain(tag, tags)
         try:
             cognito("admin-create-user", "--username", email,
                     "--user-attributes", f"Name=email,Value={email}", "Name=email_verified,Value=true",
@@ -686,6 +894,9 @@ def api_create_user(b):
             except Fail as e:
                 audit("user.group.add", email, False, f"{g}: {e}")
                 warn.append(f"ユーザーは作成しましたが、{g} への追加に失敗しました。グループ変更でやり直してください（{e}）")
+        if tag:
+            for e in set_user_tag(email, email, tag, tags, []):
+                warn.append(f"ユーザーは作成しましたが、所属の設定に失敗しました。「変更」でやり直してください（{e}）")
     if not groups:
         warn.append("グループなしで作成しました。基本ポリシー（全員向け）のモデルと上限が適用されます")
     return {"ok": True, "warn": warn}
@@ -693,7 +904,7 @@ def api_create_user(b):
 
 def api_set_groups(username, b):
     groups = b.get("groups")
-    if not isinstance(groups, list) or not all(isinstance(g, str) and GROUP_RE.match(g) for g in groups):
+    if not isinstance(groups, list) or not all(isinstance(g, str) and GROUP_RE.match(g) and not is_tag(g) for g in groups):
         raise Fail("グループの指定が正しくありません")
     with LOCK:
         u = find_user(username)
@@ -701,7 +912,8 @@ def api_set_groups(username, b):
         bad = [g for g in groups if g not in known]
         if bad:
             raise Fail(f"Cognito にないグループです: {', '.join(bad)}")
-        cur = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", u["username"]).get("Groups", [])]
+        cur_all = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", u["username"]).get("Groups", [])]
+        cur = [g for g in cur_all if not is_tag(g)]  # 部署タグは所属の変更で扱う
         errs = []
         for g in groups:
             if g not in cur:
@@ -721,6 +933,10 @@ def api_set_groups(username, b):
                     errs.append(str(e))
         if errs:
             raise Fail("一部のグループ変更に失敗しました: " + " / ".join(errs), 502)
+        if "tag" in b:
+            errs = set_user_tag(u["username"], u["email"], check_tag_arg(b.get("tag")), list_tags(), cur_all)
+            if errs:
+                raise Fail("グループは変更しましたが、所属の変更に一部失敗しました: " + " / ".join(errs), 502)
     return {"ok": True}
 
 
@@ -771,13 +987,15 @@ def api_create_group(b):
     name = body_str(b, "name")
     if not GROUP_RE.match(name):
         raise Fail("グループ名は英数字と . _ - の64文字以内で、英数字で始めます")
+    if is_tag(name):
+        raise Fail(f"{TAG_PREFIX} で始まる名前は部署用です。部署の画面で作ってください")
     desc = (b.get("description") or "").strip()
     if len(desc) > 2048:
         raise Fail("説明が長すぎます")
     models = b.get("models")
     warn = []
     with LOCK:
-        if name in {g["name"] for g in list_groups()}:
+        if name in {g["name"] for g in list_groups(include_tags=True)}:
             raise Fail(f"{name} はすでにあります")
         if models:
             st = template_state()
@@ -804,7 +1022,7 @@ def api_create_group(b):
 
 
 def api_delete_group(name):
-    if not GROUP_RE.match(name):
+    if not GROUP_RE.match(name) or is_tag(name):
         raise Fail("グループ名が正しくありません")
     warn = []
     with LOCK:
@@ -844,7 +1062,8 @@ def api_limits():
             l["email"] = by_sub.get(uid)
     return {"limits": limits, "users": sorted(({"sub": u["sub"], "email": u["email"]} for u in users.values() if u["sub"]),
                                               key=lambda x: (x["email"] or "").lower()),
-            "groups": [g["name"] for g in list_groups()]}
+            "groups": [g["name"] for g in list_groups()],
+            "tags": list_tags()}
 
 
 def api_set_limit(b):
@@ -909,7 +1128,8 @@ def api_report(q):
         out.append({"user": a.get("user_id"), "email": a.get("email_address"), "name": a.get("name"),
                     "group": g.get("rbac_group_id"), "cents": float(r["cost"]["amount"])})
     out.sort(key=lambda x: -x["cents"])
-    return {"rows": out, "refreshed": refreshed}
+    tags = list_tags() if by == "rbac_group_id" else []
+    return {"rows": out, "refreshed": refreshed, "tags": tags}
 
 
 def api_status():
@@ -1028,6 +1248,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_overview()
             if seg == ["groups"]:
                 return api_groups()
+            if seg == ["tags"]:
+                return api_tags()
             if seg == ["policies"]:
                 st = template_state()
                 st["knownGroups"] = [g["name"] for g in list_groups()]
@@ -1047,6 +1269,12 @@ class Handler(BaseHTTPRequestHandler):
                 return api_user_enable(seg[1], seg[2] == "enable")
             if seg == ["groups"]:
                 return api_create_group(b)
+            if seg == ["tags"]:
+                return api_create_tag(b)
+            if len(seg) == 2 and seg[0] == "tags":
+                return api_update_tag(seg[1], b)
+            if len(seg) == 3 and seg[0] == "users" and seg[2] == "tag":
+                return api_set_user_tag(seg[1], b)
             if seg == ["policies"]:
                 return api_save_policies(b)
             if seg == ["limits"]:
@@ -1059,6 +1287,8 @@ class Handler(BaseHTTPRequestHandler):
                 return api_delete_user(seg[1])
             if len(seg) == 2 and seg[0] == "groups":
                 return api_delete_group(seg[1])
+            if len(seg) == 2 and seg[0] == "tags":
+                return api_delete_tag(seg[1])
             if len(seg) == 2 and seg[0] == "limits":
                 return api_delete_limit(seg[1])
         return None

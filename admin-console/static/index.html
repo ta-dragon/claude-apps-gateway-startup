@@ -20,6 +20,7 @@
 <nav id="tabs" role="tablist" aria-label="管理メニュー">
   <button role="tab" id="t-users" aria-controls="tab-users" data-tab="users">ユーザー</button>
   <button role="tab" id="t-groups" aria-controls="tab-groups" data-tab="groups">グループ</button>
+  <button role="tab" id="t-tags" aria-controls="tab-tags" data-tab="tags">部署<span id="tagMark" class="mark" hidden></span></button>
   <button role="tab" id="t-models" aria-controls="tab-models" data-tab="models">モデル（グループ別）<span id="dirtyMark" class="mark" hidden>未保存</span></button>
   <button role="tab" id="t-report" aria-controls="tab-report" data-tab="report">利用料</button>
   <button role="tab" id="t-limits" aria-controls="tab-limits" data-tab="limits">利用上限</button>
@@ -35,6 +36,7 @@
     <form id="addUser" class="row" novalidate>
       <label>メールアドレス <input name="email" type="email" required autocomplete="off" placeholder="例: yamada@example.co.jp" aria-describedby="addUserNote"></label>
       <fieldset><legend>グループ</legend><span class="groupChecks"></span></fieldset>
+      <label>所属 <select name="tag" class="tagSelect"></select></label>
       <button type="submit">追加して招待メールを送る</button>
       <p id="addUserNote" class="muted small">仮パスワード入りの招待メールが本人に届きます。Cognito の既定のメール送信は1日50通までです。</p>
     </form>
@@ -47,7 +49,7 @@
   <div class="scroll">
   <table class="list" id="userTable">
     <thead><tr>
-      <th scope="col">メールアドレス</th><th scope="col">状態</th><th scope="col">グループ</th>
+      <th scope="col">メールアドレス</th><th scope="col">状態</th><th scope="col">グループ</th><th scope="col">所属</th>
       <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="daily" type="button">今日</button></th>
       <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="weekly" type="button">今週</button></th>
       <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="monthly" type="button">今月</button></th>
@@ -80,6 +82,29 @@
   <p class="muted small note">上限の「—」は未設定で、全社の既定値が効きます。グループの利用額は、その日に所属していたメンバーの合計です（複数のグループに入っている人は、それぞれに数えます）。</p>
 </section>
 
+<section id="tab-tags" class="tab" role="tabpanel" aria-labelledby="t-tags" hidden>
+  <details class="adder">
+    <summary>部署を追加</summary>
+    <form id="addTag" class="row" novalidate>
+      <label id="tagParent">上の部署 <select name="parent"></select></label>
+      <label>表示名 <input name="label" placeholder="例: 営業部、第一課、一係" autocomplete="off"></label>
+      <label>ID <input name="id" placeholder="例: sales, sales-1" autocomplete="off" aria-describedby="tagIdNote"></label>
+      <label>今月の目安（ドル） <input name="budget" type="text" inputmode="decimal" placeholder="なしなら空欄" autocomplete="off"></label>
+      <button type="submit">追加</button>
+      <p id="tagIdNote" class="muted small">部・課・係のように、何段でも下に部署を作れます。上の部署を「なし」にすると、いちばん上の部署になります。ID は英小文字・数字・- で、あとから変えられません（Cognito には tag-ID のグループとして作ります）。ある部署に入れた人は、その上の部署すべてにも自動で入ります。</p>
+    </form>
+  </details>
+  <div class="bar"><span class="spacer"></span><button class="ghost" data-reload="tags" type="button">再読み込み</button></div>
+  <div class="scroll">
+  <table class="list" id="tagTable">
+    <thead><tr><th scope="col">部署</th><th scope="col" class="num">人数</th><th scope="col">1人あたりの上限（日／週／月）</th><th scope="col" class="num">今日</th><th scope="col" class="num">今週</th><th scope="col" class="num">今月</th><th scope="col" class="w-budget">今月の目安</th><th scope="col"><span class="sr">操作</span></th></tr></thead>
+    <tbody id="tagRows"></tbody>
+  </table>
+  </div>
+  <p id="tagInfo" class="muted small note"></p>
+  <p class="muted small note">「1人あたりの上限」は部署の一人ひとりに効き、超えた人だけが止まります（個人の上限があればそちらが優先、複数あれば一番厳しいもの）。「今月の目安」は部署の合計の目安で、超えても止まりません。80% を超えると黄色、100% を超えると赤で表示します。上の部署の金額には、その下のすべての部署の人の分も含みます。所属を変えると、変えた日以降の利用から新しい部署に数えます。</p>
+</section>
+
 <section id="tab-models" class="tab" role="tabpanel" aria-labelledby="t-models" hidden>
   <div class="card">
     <h2>グループごとに使えるモデル</h2>
@@ -107,7 +132,7 @@
   <form id="reportForm" class="card row" novalidate>
     <h2>利用料レポート</h2>
     <label>集計単位
-      <select name="by"><option value="actor">ユーザーごと</option><option value="rbac_group_id">グループごと</option></select></label>
+      <select name="by"><option value="actor">ユーザーごと</option><option value="rbac_group_id">グループごと</option><option value="tag">部署ごと</option></select></label>
     <label>期間
       <select name="preset">
         <option value="thisMonth">今月</option><option value="lastMonth">先月</option>
@@ -133,7 +158,7 @@
   <form id="limitForm" class="card row" novalidate>
     <h2>利用上限を設定</h2>
     <label>対象
-      <select name="type"><option value="user">ユーザー</option><option value="rbac_group">グループ（1人あたり）</option><option value="organization">全社の既定値</option></select></label>
+      <select name="type"><option value="user">ユーザー</option><option value="rbac_group">グループ（1人あたり）</option><option value="tag">部署（1人あたり）</option><option value="organization">全社の既定値</option></select></label>
     <label id="limitTarget"><span id="limitTargetLabel">ユーザー</span> <select name="target"></select></label>
     <label>期間
       <select name="period"><option value="daily">日（毎日 9:00 JST に戻る）</option><option value="weekly">週（月曜 9:00 JST）</option><option value="monthly" selected>月（1日 9:00 JST）</option></select></label>
@@ -144,7 +169,7 @@
   </form>
   <details class="rule">
     <summary>上限の決まり方</summary>
-    <p>個人の上限 → グループの上限（複数所属なら一番厳しいもの）→ 全社の既定値 → 上限なし、の順に、最初に見つかったものが効きます。日・週・月は別々に判定し、どれか1つを超えると止まります。「上限なし」を設定すると、下の順位の既定値を打ち消して無制限にします。行を削除すると、次の順位の上限が効きます。</p>
+    <p>個人の上限 → グループ・部署の上限（複数あれば一番厳しいもの）→ 全社の既定値 → 上限なし、の順に、最初に見つかったものが効きます。日・週・月は別々に判定し、どれか1つを超えると止まります。「上限なし」を設定すると、下の順位の既定値を打ち消して無制限にします。行を削除すると、次の順位の上限が効きます。</p>
   </details>
   <div class="bar">
     <input id="limitFilter" type="search" placeholder="対象で絞り込み" aria-label="上限を絞り込み">

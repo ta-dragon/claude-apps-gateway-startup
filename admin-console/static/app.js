@@ -5,7 +5,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const PERIODS = ["daily", "weekly", "monthly"];
 const PERIOD_JA = { daily: "日", weekly: "週", monthly: "月" };
-const TABS = ["users", "groups", "models", "report", "limits", "apply"];
+const TABS = ["users", "groups", "tags", "models", "report", "limits", "apply"];
 
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
@@ -104,6 +104,45 @@ const S = {
   draft: null, draftBase: null, draftEtag: null, apply: { state: "idle" }, userSort: null, reportDone: false,
 };
 const adminGroups = () => new Set((S.policies && S.policies.adminGroups) || []);
+
+// 部署タグ（部・課・係など、何段でも入れ子にできる）。名前は Cognito のグループ名（tag-…）
+let TAGS = new Map();
+function setTags(list) { TAGS = new Map((list || []).map((t) => [t.name, t])); }
+const isTag = (n) => typeof n === "string" && n.startsWith("tag-");
+// いちばん上からその部署までの並び
+function tagPath(name) {
+  const out = [];
+  while (TAGS.has(name) && !out.includes(name)) { out.unshift(name); name = TAGS.get(name).parent; }
+  return out;
+}
+const tagDepth = (name) => Math.max(tagPath(name).length - 1, 0);
+function tagLabel(name) {
+  if (!TAGS.has(name)) return name;
+  return tagPath(name).map((n) => TAGS.get(n).label).join(" / ");
+}
+// 上の部署のすぐ後に、その下の部署を続けた並び（各要素に depth を付ける）
+function tagTree() {
+  const all = [...TAGS.values()];
+  const by = (a, b) => a.label.localeCompare(b.label, "ja");
+  const out = [], seen = new Set();
+  const walk = (t, depth) => {
+    if (seen.has(t.name)) return;
+    seen.add(t.name); out.push({ ...t, depth });
+    for (const c of all.filter((x) => x.parent === t.name).sort(by)) walk(c, depth + 1);
+  };
+  for (const r of all.filter((t) => !TAGS.has(t.parent)).sort(by)) walk(r, 0);
+  for (const t of all.sort(by)) walk(t, 0);  // 輪になっているものも落とさない
+  return out;
+}
+// その人の所属（入っている部署のうち、いちばん下のもの）
+function userTag(u) {
+  const ts = (u.tags || []).filter((n) => TAGS.has(n));
+  return ts.sort((a, b) => tagDepth(b) - tagDepth(a))[0] || null;
+}
+function fillTagSelect(sel, value = "") {
+  sel.replaceChildren(h("option", { value: "" }, "なし"), ...tagTree().map((t) => h("option", { value: t.name }, tagLabel(t.name))));
+  sel.value = value || "";
+}
 const groupLabel = (g) => adminGroups().has(g) ? [g, h("span", { class: "tag admin" }, "管理者権限")] : [g];
 
 async function loadPolicies() {
@@ -173,7 +212,7 @@ function showTab(name) {
 }
 
 const RENDER = {
-  users: renderUsers, groups: renderGroups, models: renderModels, report: renderReport,
+  users: renderUsers, groups: renderGroups, tags: renderTags, models: renderModels, report: renderReport,
   limits: renderLimits, apply: renderApply,
 };
 
@@ -188,30 +227,33 @@ function groupChecks(container, groups, checked = []) {
 function loadingRow(tbody, cols) { tbody.replaceChildren(h("tr", {}, h("td", { colspan: cols, class: "muted" }, "読み込み中…"))); }
 
 async function renderUsers() {
-  loadingRow($("#userRows"), 8);
+  loadingRow($("#userRows"), 9);
   const [data] = await Promise.all([api("GET", "users"), S.policies ? null : loadPolicies()]);
   S.users = data;
+  setTags(data.tags);
   groupChecks($("#addUser .groupChecks"), data.groups, data.groups.some((g) => g.name === "claude-standard") ? ["claude-standard"] : []);
+  const ts = $("#addUser .tagSelect"); fillTagSelect(ts, ts.value);
   drawUsers();
 }
 
 function effLimitText(x) {
   if (!x || x.limit === undefined) return "—";
   if (x.limit === null && !x.source) return "上限なし";
-  const src = x.source ? ({ user: "個人", rbac_group: x.source.rbac_group_id, organization: "全社" }[x.source.type] || "") : "";
+  const src = x.source ? ({ user: "個人", rbac_group: tagLabel(x.source.rbac_group_id), organization: "全社" }[x.source.type] || "") : "";
   return `${limitText(x.limit)}${src ? `（${src}）` : ""}`;
 }
 
 function drawUsers() {
   const f = $("#userFilter").value.trim().toLowerCase();
-  let rows = S.users.users.filter((u) => !f || (u.email || "").toLowerCase().includes(f) || u.groups.some((g) => g.toLowerCase().includes(f)));
+  let rows = S.users.users.filter((u) => !f || (u.email || "").toLowerCase().includes(f) || u.groups.some((g) => g.toLowerCase().includes(f))
+    || (userTag(u) && tagLabel(userTag(u)).toLowerCase().includes(f)));
   if (S.userSort) {
     const sp = (u) => Number(u.usage[S.userSort] ? u.usage[S.userSort].spend : 0);
     rows = [...rows].sort((a, b) => sp(b) - sp(a));
   }
   for (const th of $$("#userTable th[aria-sort]")) th.setAttribute("aria-sort", $("button", th).dataset.sort === S.userSort ? "descending" : "none");
   if (!rows.length) {
-    $("#userRows").replaceChildren(h("tr", {}, h("td", { colspan: 8, class: "empty" },
+    $("#userRows").replaceChildren(h("tr", {}, h("td", { colspan: 9, class: "empty" },
       f ? "条件に合うユーザーはいません。絞り込みを変えてください。" : "ユーザーがいません。「ユーザーを追加」から登録します。")));
     return;
   }
@@ -222,10 +264,11 @@ function drawUsers() {
       h("td", { class: "strong" }, who),
       h("td", {}, h("span", { class: "tag " + (u.enabled ? (status === "招待中" ? "wait" : "on") : "offtag") }, status)),
       h("td", {}, u.groups.length ? u.groups.flatMap((g, i) => [i ? ", " : "", ...groupLabel(g)]) : h("span", { class: "muted" }, "なし（基本ポリシー）")),
+      h("td", {}, userTag(u) ? tagLabel(userTag(u)) : h("span", { class: "muted" }, "なし")),
       ...PERIODS.map((p) => h("td", { class: "num" }, usd(u.usage[p] ? u.usage[p].spend : 0))),
       h("td", { class: "small" }, PERIODS.map((p) => effLimitText(u.usage[p])).join(" ／ ")),
       h("td", { class: "actions" },
-        h("button", { class: "ghost", type: "button", "aria-label": `${who} のグループを変更`, onclick: () => editUserGroups(u) }, "グループ"),
+        h("button", { class: "ghost", type: "button", "aria-label": `${who} のグループと所属を変更`, onclick: () => editUserGroups(u) }, "変更"),
         h("button", { class: "ghost", type: "button", "aria-label": `${who} の上限を設定`, onclick: () => gotoLimit("user", u.sub) }, "上限"),
         u.enabled
           ? h("button", { class: "ghost", type: "button", "aria-label": `${who} を無効化`, onclick: (e) => toggleUser(e.currentTarget, u, false) }, "無効化")
@@ -246,14 +289,19 @@ async function confirmAdminGrant(email, before, after) {
 async function editUserGroups(u) {
   const box = h("div", { class: "checks" });
   groupChecks(box, S.users.groups, u.groups);
-  const body = h("div", {}, h("p", { class: "strong" }, u.email), box,
-    h("p", { class: "muted small" }, "どれにも入れないと、基本ポリシーのモデルと全社の上限になります。本人の次のトークン更新（最大1時間）で効きます。"));
-  if (!(await confirmDlg("グループを変更", body, "変更"))) return;
+  const sel = h("select", { name: "tag" });
+  fillTagSelect(sel, userTag(u));
+  const body = h("div", {}, h("p", { class: "strong" }, u.email),
+    h("fieldset", {}, h("legend", {}, "グループ（使えるモデル）"), box),
+    h("p", { class: "muted small" }, "どれにも入れないと、基本ポリシーのモデルと全社の上限になります。"),
+    h("label", { class: "confirm" }, "所属（部署）", sel),
+    h("p", { class: "muted small" }, "選んだ部署の上にある部署すべてにも入ります。本人の次のトークン更新（最大1時間）で効きます。"));
+  if (!(await confirmDlg("グループと所属を変更", body, "変更"))) return;
   const groups = $$("input:checked", box).map((i) => i.value);
   if (!(await confirmAdminGrant(u.email, u.groups, groups))) return;
   await guard(null, async () => {
-    await api("POST", `users/${encodeURIComponent(u.username)}/groups`, { groups });
-    toast(`${u.email} のグループを変更しました`);
+    await api("POST", `users/${encodeURIComponent(u.username)}/groups`, { groups, tag: sel.value || null });
+    toast(`${u.email} のグループと所属を変更しました`);
     await renderUsers();
   });
 }
@@ -288,7 +336,7 @@ $("#addUser").addEventListener("submit", async (e) => {
   const groups = $$(".groupChecks input:checked", f).map((i) => i.value);
   if (!(await confirmAdminGrant(email, [], groups))) return;
   await guard($("button[type=submit]", f), async () => {
-    const r = await api("POST", "users", { email, groups });
+    const r = await api("POST", "users", { email, groups, tag: f.tag.value || null });
     toast(`${email} を追加しました。招待メールが届きます`); showWarn(r);
     f.email.value = "";
     await renderUsers();
@@ -359,6 +407,120 @@ $("#addGroup").addEventListener("submit", async (e) => {
     toast(`${name} を追加しました`); showWarn(r);
     f.reset();
     await renderGroups();
+  });
+});
+
+// ---------------------------------------------------------------- 部署（部・課・係など）
+async function renderTags() {
+  loadingRow($("#tagRows"), 8);
+  const [d, lim] = await Promise.all([api("GET", "tags"), api("GET", "limits")]);
+  S.tagData = d; S.limits = lim;
+  setTags(d.tags);
+  fillTagParents();
+  drawTags();
+}
+
+function fillTagParents() {
+  const sel = $("#addTag").parent;
+  const v = sel.value;
+  sel.replaceChildren(h("option", { value: "" }, "なし（いちばん上）"), ...tagTree().map((t) => h("option", { value: t.name }, tagLabel(t.name))));
+  sel.value = TAGS.has(v) ? v : "";
+}
+
+function budgetCell(t) {
+  if (!t.budget) return h("td", { class: "muted" }, "なし");
+  const used = Number(t.usage.monthly || 0), cap = Number(t.budget);
+  const pct = cap > 0 ? Math.round((used / cap) * 100) : 0;
+  const lvl = pct >= 100 ? "over" : pct >= 80 ? "near" : "";
+  return h("td", { class: "budget " + lvl },
+    h("div", { class: "budgetText" }, h("span", { class: "num" }, `${usd(used)} / ${usd(cap)}`), h("span", { class: "pct" }, `${pct}%`)),
+    h("div", { class: "meter", role: "img", "aria-label": `目安の${pct}%` }, h("span", { style: null, "data-pct": Math.min(pct, 100) })));
+}
+
+function drawTags() {
+  const d = S.tagData;
+  const lim = S.limits.limits;
+  const rows = tagTree().map((t0) => {
+    const t = d.tags.find((x) => x.name === t0.name);
+    const lims = PERIODS.map((p) => {
+      const l = lim.find((x) => x.scope.type === "rbac_group" && x.scope.rbac_group_id === t.name && x.period === p);
+      return l ? limitText(l.amount) : "—";
+    }).join(" ／ ");
+    const block = t.children.length ? `下に部署が ${t.children.length} つ` : t.members ? `所属 ${t.members} 人` : null;
+    const people = t.children.length ? `${t.members}（直属 ${t.direct}）` : String(t.members);
+    return h("tr", { class: t0.depth ? "child" : "", "data-depth": t0.depth },
+      h("td", { class: t0.depth ? "" : "strong" }, t0.depth ? h("span", { class: "branch", "aria-hidden": "true" }) : "", t.label,
+        h("span", { class: "muted small id" }, t.name.slice(4))),
+      h("td", { class: "num" }, people),
+      h("td", { class: "small" }, lims),
+      ...PERIODS.map((p) => h("td", { class: "num" }, usd(t.usage[p] || 0))),
+      budgetCell(t),
+      h("td", { class: "actions" },
+        h("button", { class: "ghost", type: "button", "aria-label": `${t.label} の1人あたりの上限を設定`, onclick: () => gotoLimit("tag", t.name) }, "上限"),
+        h("button", { class: "ghost", type: "button", "aria-label": `${t.label} の目安と表示名を変更`, onclick: () => editTag(t) }, "編集"),
+        block ? h("span", { class: "blocked", title: "削除するには先にこれを解消します" }, `削除不可：${block}`)
+          : h("button", { class: "ghost danger", type: "button", "aria-label": `${t.label} を削除`, onclick: (e) => deleteTag(e.currentTarget, t) }, "削除")));
+  });
+  $("#tagRows").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 8, class: "empty" }, "部署がありません。「部署を追加」から、まずいちばん上の部署（例: 営業部）を作ります。"))]));
+  for (const m of $$("#tagRows .meter span")) m.style.width = m.dataset.pct + "%";
+  // 段の深さに応じて字下げする（CSP のため style 属性ではなく JS で設定）
+  for (const tr of $$("#tagRows tr[data-depth]")) tr.cells[0].style.paddingLeft = (12 + Number(tr.dataset.depth) * 22) + "px";
+  $("#tagInfo").textContent = `所属のない人 ${d.untagged} 人 ／ 全 ${d.users} 人`;
+  const over = d.tags.filter((t) => t.budget && Number(t.usage.monthly || 0) >= Number(t.budget)).length;
+  const mk = $("#tagMark");
+  mk.hidden = !over; mk.textContent = `目安超え ${over}`; mk.className = "mark over";
+}
+
+async function editTag(t) {
+  const label = h("input", { value: t.label, autocomplete: "off" });
+  const budget = h("input", { value: t.budget ? (Number(t.budget) / 100).toFixed(2) : "", inputmode: "decimal", placeholder: "なしなら空欄", autocomplete: "off" });
+  const body = h("div", {},
+    h("label", { class: "confirm" }, "表示名", label),
+    h("label", { class: "confirm" }, "今月の目安（ドル）", budget),
+    h("p", { class: "muted small" }, "目安は部署の合計の目安です。超えても利用は止まりません。止めたいときは「上限」で1人あたりの上限を設定します。"));
+  if (!(await confirmDlg(`${tagLabel(t.name)} を編集`, body, "保存"))) return;
+  let cents = null;
+  if (budget.value.trim()) {
+    cents = dollarsToCents(budget.value);
+    if (cents === null) { showError("目安はドルの金額を小数2桁までで入れます（例: 500 や 120.50）"); return; }
+  }
+  if (!label.value.trim()) { showError("表示名を入れます"); return; }
+  await guard(null, async () => {
+    await api("POST", `tags/${encodeURIComponent(t.name)}`, { label: label.value.trim(), budget: cents });
+    toast(`${label.value.trim()} を保存しました`);
+    await renderTags();
+  });
+}
+
+async function deleteTag(btn, t) {
+  const lims = S.limits.limits.filter((l) => l.scope.type === "rbac_group" && l.scope.rbac_group_id === t.name);
+  const body = h("div", {}, h("p", {}, `${tagLabel(t.name)} を削除します。元に戻せません。これまでの利用額の記録はゲートウェイに残ります。`),
+    lims.length ? h("p", {}, `この部署の上限 ${lims.length} 件も削除します。`) : "");
+  if (!(await confirmDlg("部署を削除", body, "削除する", { danger: true, requireText: t.label }))) return;
+  await guard(btn, async () => {
+    const r = await api("DELETE", `tags/${encodeURIComponent(t.name)}`);
+    toast(`${t.label} を削除しました`); showWarn(r);
+    await renderTags();
+  });
+}
+
+$("#addTag").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  for (const n of ["label", "id", "budget"]) fieldError(f[n], null);
+  const label = f.label.value.trim(), id = f.id.value.trim().toLowerCase();
+  if (!label) { fieldError(f.label, "表示名を入れます（例: 営業部）"); return; }
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id)) { fieldError(f.id, "英小文字・数字・- で、英小文字か数字で始めます（例: sales, sales-1）"); return; }
+  let budget = null;
+  if (f.budget.value.trim()) {
+    budget = dollarsToCents(f.budget.value);
+    if (budget === null) { fieldError(f.budget, "ドルの金額を小数2桁までで入れます（例: 500）"); return; }
+  }
+  await guard($("button[type=submit]", f), async () => {
+    await api("POST", "tags", { parent: f.parent.value || null, label, id, budget });
+    toast(`${label} を追加しました`);
+    f.label.value = ""; f.id.value = ""; f.budget.value = "";
+    await renderTags();
   });
 });
 
@@ -513,16 +675,29 @@ async function runReport(btn) {
   if ((new Date(endEx) - new Date(f.start.value)) / 86400000 > 31) { fieldError(f.end, "一度に集計できるのは31日までです"); return; }
   await guard(btn, async () => {
     loadingRow($("#reportRows"), 3);
-    const q = new URLSearchParams({ by: f.by.value, start: f.start.value, end: endEx });
+    const mode = f.by.value;
+    const q = new URLSearchParams({ by: mode === "actor" ? "actor" : "rbac_group_id", start: f.start.value, end: endEx });
     const r = await api("GET", "report?" + q);
-    const byUser = f.by.value === "actor";
-    lastReport = { ...r, byUser, start: f.start.value, end: f.end.value };
-    $("#reportHead").replaceChildren(h("tr", {}, byUser ? [h("th", { scope: "col" }, "メールアドレス"), h("th", { scope: "col" }, "名前")] : [h("th", { scope: "col" }, "グループ")], h("th", { scope: "col", class: "num" }, "利用額")));
-    const total = r.rows.reduce((a, x) => a + x.cents, 0);
+    const byUser = mode === "actor";
+    if (!byUser) {
+      setTags(r.tags);
+      r.rows = r.rows.filter((x) => mode === "tag" ? isTag(x.group) : !isTag(x.group));
+      if (mode === "tag") {
+        const order = new Map(tagTree().map((t, i) => [t.name, i]));
+        r.rows = r.rows.map((x) => ({ ...x, label: TAGS.has(x.group) ? tagLabel(x.group) : `${x.group}（削除済み）` }))
+          .sort((a, b) => (order.get(a.group) ?? 1e9) - (order.get(b.group) ?? 1e9));
+      }
+    }
+    lastReport = { ...r, byUser, mode, start: f.start.value, end: f.end.value };
+    $("#reportHead").replaceChildren(h("tr", {}, byUser ? [h("th", { scope: "col" }, "メールアドレス"), h("th", { scope: "col" }, "名前")] : [h("th", { scope: "col" }, mode === "tag" ? "部署" : "グループ")], h("th", { scope: "col", class: "num" }, "利用額")));
+    // 部署ごとは、いちばん上の部署の行だけを足す（下の部署の分は上の部署に含まれているため）
+    const counted = mode === "tag" ? r.rows.filter((x) => !TAGS.has(x.group) || tagDepth(x.group) === 0) : r.rows;
+    const total = counted.reduce((a, x) => a + x.cents, 0);
     $("#reportRows").replaceChildren(...(r.rows.length ? r.rows.map((x) => h("tr", {},
-      byUser ? [h("td", {}, x.email || x.user), h("td", {}, x.name || "")] : [h("td", {}, x.group || "グループの記録なし")],
+      byUser ? [h("td", {}, x.email || x.user), h("td", {}, x.name || "")] : [h("td", {}, x.label || x.group || "グループの記録なし")],
       h("td", { class: "num" }, usd(x.cents)))) : [h("tr", {}, h("td", { colspan: 3, class: "empty" }, "この期間の利用はありません。"))]));
-    $("#reportFoot").replaceChildren(h("tr", {}, h("th", { scope: "row", colspan: byUser ? 2 : 1 }, byUser ? "合計" : "合計（複数所属の人は重複して数えます）"), h("td", { class: "num total" }, usd(total))));
+    const totalLabel = byUser ? "合計" : mode === "tag" ? "合計（いちばん上の部署の行の合計。下の部署の分は上の部署に含まれます）" : "合計（複数所属の人は重複して数えます）";
+    $("#reportFoot").replaceChildren(h("tr", {}, h("th", { scope: "row", colspan: byUser ? 2 : 1 }, totalLabel), h("td", { class: "num total" }, usd(total))));
     $("#reportInfo").textContent = `${f.start.value} 〜 ${f.end.value}（UTC の日） ・ ${r.rows.length} 行 ・ 集計時刻 ${fmtTime(r.refreshed)}`;
     $("#csv").disabled = false;
   });
@@ -531,12 +706,14 @@ $("#reportForm").addEventListener("submit", (e) => { e.preventDefault(); runRepo
 $("#csv").addEventListener("click", () => {
   if (!lastReport) return;
   const q = (s) => `"${String(s ?? "").replace(/"/g, '""')}"`;
-  const head = lastReport.byUser ? "email,name,user_id,usd" : "group,usd";
+  const tag = lastReport.mode === "tag";
+  const head = lastReport.byUser ? "email,name,user_id,usd" : tag ? "department,group,usd" : "group,usd";
   const lines = lastReport.rows.map((x) => lastReport.byUser
     ? [q(x.email), q(x.name), q(x.user), (x.cents / 100).toFixed(2)].join(",")
-    : [q(x.group || ""), (x.cents / 100).toFixed(2)].join(","));
+    : tag ? [q(x.label), q(x.group), (x.cents / 100).toFixed(2)].join(",")
+      : [q(x.group || ""), (x.cents / 100).toFixed(2)].join(","));
   const blob = new Blob(["﻿" + [head, ...lines].join("\r\n") + "\r\n"], { type: "text/csv" });
-  const a = h("a", { href: URL.createObjectURL(blob), download: `usage-${lastReport.byUser ? "users" : "groups"}-${lastReport.start}_${lastReport.end}.csv` });
+  const a = h("a", { href: URL.createObjectURL(blob), download: `usage-${lastReport.byUser ? "users" : tag ? "departments" : "groups"}-${lastReport.start}_${lastReport.end}.csv` });
   document.body.append(a); a.click(); a.remove();
 });
 
@@ -547,6 +724,7 @@ function gotoLimit(type, target) { pendingLimitTarget = { type, target }; showTa
 async function renderLimits() {
   loadingRow($("#limitRows"), 6);
   S.limits = await api("GET", "limits");
+  setTags(S.limits.tags);
   const f = $("#limitForm");
   if (pendingLimitTarget) f.type.value = pendingLimitTarget.type;
   fillLimitTargets();
@@ -558,20 +736,22 @@ function fillLimitTargets() {
   const f = $("#limitForm");
   const t = f.type.value;
   $("#limitTarget").hidden = t === "organization";
-  $("#limitTargetLabel").textContent = t === "user" ? "ユーザー" : "グループ";
+  $("#limitTargetLabel").textContent = { user: "ユーザー", rbac_group: "グループ", tag: "部署" }[t] || "";
   const opts = t === "user" ? S.limits.users.map((u) => h("option", { value: u.sub }, u.email || u.sub))
-    : S.limits.groups.map((g) => h("option", { value: g }, g));
+    : t === "tag" ? tagTree().map((x) => h("option", { value: x.name }, tagLabel(x.name)))
+      : S.limits.groups.map((g) => h("option", { value: g }, g));
   f.target.replaceChildren(...opts);
 }
 
-const scopeName = (l) => l.scope.type === "organization" ? "全社の既定値" : l.scope.type === "rbac_group" ? l.scope.rbac_group_id : (l.email || `Cognito にいない人（${l.scope.user_id}）`);
-const scopeType = (l) => ({ organization: "全社", rbac_group: "グループ", user: "ユーザー" })[l.scope.type];
+const scopeName = (l) => l.scope.type === "organization" ? "全社の既定値" : l.scope.type === "rbac_group" ? tagLabel(l.scope.rbac_group_id) : (l.email || `Cognito にいない人（${l.scope.user_id}）`);
+const scopeKind = (l) => l.scope.type === "rbac_group" && isTag(l.scope.rbac_group_id) ? "tag" : l.scope.type;
+const scopeType = (l) => ({ organization: "全社", rbac_group: "グループ", tag: "部署", user: "ユーザー" })[scopeKind(l)];
 
 function drawLimits() {
   const f = $("#limitFilter").value.trim().toLowerCase();
-  const order = { organization: 0, rbac_group: 1, user: 2 };
+  const order = { organization: 0, rbac_group: 1, tag: 2, user: 3 };
   const rows = S.limits.limits.filter((l) => !f || scopeName(l).toLowerCase().includes(f))
-    .sort((a, b) => order[a.scope.type] - order[b.scope.type] || scopeName(a).localeCompare(scopeName(b)) || PERIODS.indexOf(a.period) - PERIODS.indexOf(b.period));
+    .sort((a, b) => order[scopeKind(a)] - order[scopeKind(b)] || scopeName(a).localeCompare(scopeName(b)) || PERIODS.indexOf(a.period) - PERIODS.indexOf(b.period));
   const empty = S.limits.limits.length
     ? "条件に合う上限はありません。"
     : "上限は1件も登録されていません。今は全員が無制限です。上のフォームで、まず全社の既定値を設定します。";
@@ -605,9 +785,10 @@ $("#limitForm").addEventListener("submit", async (e) => {
     if (amount === null) { fieldError(f.dollars, "ドルの金額を小数2桁までで入れます（例: 100 や 12.50）。無制限にするなら「上限なしにする」"); return; }
   }
   fieldError(f.dollars, null);
-  const scope = type === "organization" ? { type } : type === "user" ? { type, user_id: f.target.value } : { type, rbac_group_id: f.target.value };
+  const scope = type === "organization" ? { type } : type === "user" ? { type, user_id: f.target.value } : { type: "rbac_group", rbac_group_id: f.target.value };
   const who = type === "organization" ? "全社の既定値" : f.target.selectedOptions[0].textContent;
-  if (!(await confirmDlg("上限を設定", `${who} の${PERIOD_JA[f.period.value]}の上限を ${limitText(amount)} にします。すぐに効きます。`, "設定"))) return;
+  const per1 = type === "rbac_group" || type === "tag" ? "（1人あたり）" : "";
+  if (!(await confirmDlg("上限を設定", `${who}${per1} の${PERIOD_JA[f.period.value]}の上限を ${limitText(amount)} にします。${per1 ? "この部署・グループの一人ひとりに効きます。" : ""}すぐに効きます。`, "設定"))) return;
   await guard($("button[type=submit]", f), async () => {
     await api("POST", "limits", { scope, period: f.period.value, amount });
     toast(`${who} の${PERIOD_JA[f.period.value]}の上限を ${limitText(amount)} にしました`);

@@ -193,3 +193,20 @@ dialog .bar { margin: 16px 0 0; }
   .bar input[type=search] { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { #toast { transition: none; } }
+
+/* ---- 部署（部・係） ---- */
+.mark.over { background: var(--err-bg); color: var(--danger); }
+#tagRows tr.child td:first-child { padding-left: 30px; font-weight: 400; }
+.branch { display: inline-block; width: 10px; height: 10px; margin: 0 8px 0 -16px; border-left: 1px solid #9aa3b1; border-bottom: 1px solid #9aa3b1; vertical-align: 4px; }
+td .id { margin-left: 8px; font-weight: 400; }
+.w-budget { width: 15em; }
+td.budget { min-width: 13em; }
+.budgetText { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
+.budgetText .pct { font-variant-numeric: tabular-nums; color: var(--muted); }
+.meter { height: 6px; margin-top: 4px; border-radius: 3px; background: #e7eaef; overflow: hidden; }
+.meter span { display: block; height: 100%; width: 0; background: var(--accent); }
+td.budget.near .meter span { background: #d08a00; }
+td.budget.near .pct { color: var(--warn-ink); font-weight: 600; }
+td.budget.over .meter span { background: var(--danger); }
+td.budget.over .pct { color: var(--danger); font-weight: 600; }
+dialog fieldset { margin-top: 4px; }
