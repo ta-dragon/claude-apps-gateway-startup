@@ -311,7 +311,7 @@ function drawHome() {
 // 確認が必要なこと。急ぐものから並べる
 function drawAttention(d) {
   const items = [];
-  const add = (kind, label, text, btn, go) => items.push(h("li", {}, h("span", { class: "tag " + kind }, label), h("span", { class: "what" }, text),
+  const add = (kind, label, text, btn, go) => items.push(h("li", { class: kind === "info" ? "info" : "" }, h("span", { class: "tag " + kind }, label), h("span", { class: "what" }, text),
     btn ? h("button", { class: "ghost", type: "button", onclick: go }, btn) : ""));
   const pol = S.policies;
   if (S.apply.state === "running") add("run", "反映中", `モデル設定を利用者に反映しています（${fmtTime(S.apply.started)} に開始）。`, "反映の画面へ", () => showTab("apply"));
@@ -420,10 +420,18 @@ function drawUsers() {
   let rows = S.users.users.filter((u) => !f || (u.email || "").toLowerCase().includes(f) || u.groups.some((g) => g.toLowerCase().includes(f))
     || (userTag(u) && tagLabel(userTag(u)).toLowerCase().includes(f)));
   if (S.userSort) {
-    const sp = (u) => u.usage[S.userSort] ? Number(u.usage[S.userSort].spend) : -1;  // 未取得は最後
-    rows = [...rows].sort((a, b) => sp(b) - sp(a));
+    const { key, dir } = S.userSort, sign = dir === "asc" ? 1 : -1;
+    if (key === "email") rows = [...rows].sort((a, b) => sign * (a.email || a.username).localeCompare(b.email || b.username));
+    else {
+      const sp = (u) => (u.usage[key] ? Number(u.usage[key].spend) : null);
+      // 利用額を受け取れなかった人（未取得）は、どちらの向きでも最後に置く
+      rows = [...rows].sort((a, b) => { const x = sp(a), y = sp(b); return x === null || y === null ? (x === null) - (y === null) : sign * (x - y); });
+    }
   }
-  for (const th of $$("#userTable th[aria-sort]")) th.setAttribute("aria-sort", $("button", th).dataset.sort === S.userSort ? "descending" : "none");
+  for (const th of $$("#userTable th[aria-sort]")) {
+    const k = $("button", th).dataset.sort;
+    th.setAttribute("aria-sort", S.userSort && S.userSort.key === k ? (S.userSort.dir === "asc" ? "ascending" : "descending") : "none");
+  }
   S.userVisible = rows.map((u) => u.username);
   updateBulk();
   if (!rows.length) {
@@ -458,7 +466,15 @@ function drawUsers() {
   }));
 }
 
-for (const b of $$("#userTable .sort")) b.addEventListener("click", () => { S.userSort = S.userSort === b.dataset.sort ? null : b.dataset.sort; drawUsers(); });
+// 押すたびに、金額は 多い順 → 少ない順 → 元の順、メールアドレスは A→Z → Z→A → 元の順
+for (const b of $$("#userTable .sort")) b.addEventListener("click", () => {
+  const key = b.dataset.sort, first = key === "email" ? "asc" : "desc", second = first === "asc" ? "desc" : "asc";
+  const cur = S.userSort && S.userSort.key === key ? S.userSort.dir : null;
+  S.userSort = cur === null ? { key, dir: first } : cur === first ? { key, dir: second } : null;
+  drawUsers();
+  const how = !S.userSort ? "元の順" : key === "email" ? (S.userSort.dir === "asc" ? "A から Z の順" : "Z から A の順") : (S.userSort.dir === "asc" ? "少ない順" : "多い順");
+  say(`${b.textContent}を${how}に並べました`);
+});
 
 // ---- 選んだ人をまとめて操作する
 const selectedUsers = () => (S.users ? S.users.users.filter((u) => S.sel.has(u.username)) : []);

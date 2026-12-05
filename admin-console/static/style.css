@@ -142,6 +142,11 @@ th .sort:hover:not(:disabled) { background: none; color: var(--accent); }
 th .sort::after { content: ""; display: inline-block; width: 0; height: 0; margin-left: 5px; vertical-align: 2px; border: 4px solid transparent; border-top-color: #b4bbc6; border-bottom: 0; }
 th[aria-sort="descending"] .sort { color: var(--accent); }
 th[aria-sort="descending"] .sort::after { border-top-color: var(--accent); }
+th[aria-sort="ascending"] .sort { color: var(--accent); }
+th[aria-sort="ascending"] .sort::after { border-top: 0; border-bottom: 4px solid var(--accent); }
+details.note { margin-top: 10px; max-width: 90ch; color: var(--muted); font-size: 12px; }
+details.note > summary { padding: 2px 0; cursor: pointer; }
+details.note p { margin: 4px 0 0; padding-left: 14px; }
 
 /* ---- 小さな部品 ---- */
 .muted { color: var(--muted); }
@@ -226,7 +231,7 @@ dialog fieldset { margin-top: 4px; }
 
 /* ---- ホーム（ダッシュボード） ---- */
 .homebar { margin-top: 0; }
-.home-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+.home-top { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; gap: 16px; margin-bottom: 16px; }
 .home-top .card { margin: 0; }
 .hero-num { font-size: 52px; font-weight: 600; line-height: 1.1; margin: 8px 0 6px; letter-spacing: -.01em; }
 .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 18px 0 0; border-top: 1px solid var(--line); }
@@ -238,7 +243,9 @@ dialog fieldset { margin-top: 4px; }
 ul.attn { list-style: none; margin: 6px 0 0; padding: 0; }
 ul.attn li { display: flex; gap: 10px; align-items: baseline; padding: 9px 0; border-bottom: 1px solid var(--line); }
 ul.attn li:last-child { border-bottom: none; }
-ul.attn .tag { flex: none; min-width: 6.5em; text-align: center; }
+ul.attn .tag { flex: none; min-width: 7.5em; text-align: center; }
+ul.attn li.info { padding: 6px 0; font-size: 13px; color: var(--muted); }
+ul.attn li:not(.info) + li.info { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 12px; }
 ul.attn .what { flex: 1; min-width: 0; }
 ul.attn button { flex: none; padding: 3px 10px; font-size: 13px; }
 ul.attn li.none { color: var(--ok-ink); padding: 14px 0; }

@@ -68,6 +68,10 @@ test.describe("ホーム", () => {
     await expect(attn).toContainText("1 人がどのグループにも入っていません");
     await expect(attn).toContainText("全社の既定の上限が未設定です");
     await expect(attn).toContainText("この管理画面から反映した記録がありません");
+    // 「確認が必要なこと」を今月の利用額より先に置き、急ぐもの（未反映）を先、参考の項目は後ろに小さく出す
+    await expect(page.locator("#tab-home .home-top > .card").first().locator("h2")).toHaveText("確認が必要なこと");
+    await expect(attn.locator("li").first()).toContainText("未反映");
+    await expect(attn.locator("li.info")).toHaveCount(3);
   });
 
   test("確認が必要なことのボタンで、その画面へ移る", async ({ page }) => {

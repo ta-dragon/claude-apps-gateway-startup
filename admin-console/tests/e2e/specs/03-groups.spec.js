@@ -180,6 +180,9 @@ test("グループの削除: 名前を入力して削除する", async ({ page }
 });
 
 test("判定の順番: 行の追加・入力の確かめ・並べ替え・外す", async ({ page }) => {
+  // ふだんは閉じている詳しい設定
+  await expect(page.locator("#orderBox")).not.toHaveAttribute("open", "");
+  await expect(page.locator("#orderBox summary")).toHaveText("詳しい設定: 判定の順番（2つ以上のグループに入っている人がいるときだけ）");
   await page.locator("#orderBox summary").click();
   const rows = page.locator("#policyRows tr");
   const n = await rows.count();

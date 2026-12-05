@@ -37,15 +37,35 @@ test("絞り込み: メール・グループで絞り、合わなければ案内
   await expect(page.locator("#userRows")).toContainText("条件に合うユーザーはいません");
 });
 
-test("並べ替え: 金額の列で多い順にし、もう一度押すと戻す", async ({ page }) => {
+test("並べ替え: 金額の列は 多い順 → 少ない順 → 元の順", async ({ page }) => {
   const daily = page.locator("#userTable button.sort[data-sort=daily]");
+  const th = page.locator("#userTable th:has(button[data-sort=daily])");
+  const emails = page.locator("#userRows tr td.strong");
   await daily.click();
-  await expect(page.locator("#userTable th:has(button[data-sort=daily])")).toHaveAttribute("aria-sort", "descending");
-  const first = page.locator("#userRows tr td.strong");
-  await expect(first.nth(0)).toHaveText("a@example.co.jp");
-  await expect(first.nth(1)).toHaveText("b@example.co.jp");
+  await expect(th).toHaveAttribute("aria-sort", "descending");
+  await expect(emails.nth(0)).toHaveText("a@example.co.jp");
+  await expect(emails.nth(1)).toHaveText("b@example.co.jp");
+  await expect(page.locator("#srStatus")).toHaveText("今日を多い順に並べました");
   await daily.click();
-  await expect(page.locator("#userTable th:has(button[data-sort=daily])")).toHaveAttribute("aria-sort", "none");
+  await expect(th).toHaveAttribute("aria-sort", "ascending");
+  await expect(emails.nth(0)).toHaveText("c@example.co.jp");
+  await expect(emails.nth(2)).toHaveText("a@example.co.jp");
+  await daily.click();
+  await expect(th).toHaveAttribute("aria-sort", "none");
+});
+
+test("並べ替え: メールアドレスは A→Z → Z→A", async ({ page }) => {
+  const btn = page.locator("#userTable button.sort[data-sort=email]");
+  const emails = page.locator("#userRows tr td.strong");
+  await btn.click();
+  await expect(page.locator("#userTable th:has(button[data-sort=email])")).toHaveAttribute("aria-sort", "ascending");
+  await expect(emails.nth(0)).toHaveText("a@example.co.jp");
+  await btn.click();
+  await expect(page.locator("#userTable th:has(button[data-sort=email])")).toHaveAttribute("aria-sort", "descending");
+  await expect(emails.nth(0)).toHaveText("c@example.co.jp");
+  // ほかの列を押すと、メールアドレスの並べ替えは外れる
+  await page.locator("#userTable button.sort[data-sort=monthly]").click();
+  await expect(page.locator("#userTable th:has(button[data-sort=email])")).toHaveAttribute("aria-sort", "none");
 });
 
 test("追加: メールアドレスの形を確かめる", async ({ page }) => {
