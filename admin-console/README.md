@@ -47,6 +47,7 @@ python3 console.py
 | --- | --- |
 | `console.py` | サーバー（Python 標準ライブラリと PyYAML だけを使う） |
 | `static/` | 画面（HTML・JavaScript・CSS） |
+| `tests/` | テスト（WSL で動かす。準備と実行の方法は `tests/README.md`） |
 | `data/audit.jsonl` | 操作の記録 |
 | `data/backups/` | 書き換える前の gateway.yaml.template |
 | `data/logs/` | 反映（deploy.sh）のログ |

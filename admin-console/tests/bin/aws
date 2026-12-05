@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# aws CLI の模擬（cognito-idp / secretsmanager / sts の一部）。状態は $MOCK_STATE の JSON
+import json, os, sys, uuid
+args = sys.argv[1:]
+st_path = os.environ["MOCK_STATE"]
+st = json.load(open(st_path)) if os.path.exists(st_path) else {"users": {}, "groups": {}}
+with open(os.environ.get("MOCK_LOG", "/dev/null"), "a") as f: f.write(" ".join(args) + "\n")
+def opt(name, multi=False):
+    if name not in args: return None
+    i = args.index(name)
+    if multi:
+        out = []
+        for a in args[i+1:]:
+            if a.startswith("--"): break
+            out.append(a)
+        return out
+    return args[i+1]
+def die(msg, code=254):
+    sys.stderr.write(f"\nAn error occurred ({msg})\n"); sys.exit(code)
+def save(): json.dump(st, open(st_path, "w"), indent=1)
+fail = os.environ.get("MOCK_FAIL", "")
+svc, op = args[0], args[1]
+if fail and fail == op: die("InternalErrorException) when calling the " + op + " operation: injected")
+# mock-fail ファイル: 1行に「操作名 グループ名」。一致した呼び出しだけ失敗させる
+ff = os.path.join(os.path.dirname(st_path), "mock-fail")
+if os.path.exists(ff):
+    for line in open(ff):
+        w = line.split()
+        if w and w[0] == op and (len(w) == 1 or opt("--group-name") == w[1]):
+            die("InternalErrorException) when calling the " + op + " operation: injected for " + " ".join(w))
+def user(name):
+    for u in st["users"].values():
+        if u["Username"] == name or u["email"] == name: return u
+    die("UserNotFoundException) when calling the operation: User does not exist.")
+def out_user(u):
+    return {"Username": u["Username"], "Attributes": [{"Name": "sub", "Value": u["sub"]}, {"Name": "email", "Value": u["email"]}, {"Name": "email_verified", "Value": "true"}],
+            "Enabled": u["Enabled"], "UserStatus": u["UserStatus"], "UserCreateDate": "2026-12-01T00:00:00+09:00"}
+r = {}
+if svc == "sts": r = {"Account": "123456789012"}
+elif svc == "secretsmanager":
+    if opt("--secret-id") != "claude-gateway-admin-write-key": die("ResourceNotFoundException) when calling GetSecretValue: not found")
+    r = {"SecretString": os.environ["MOCK_ADMIN_KEY"]}
+elif op == "list-groups": r = {"Groups": [{"GroupName": g, "Description": d} for g, d in st["groups"].items()]}
+elif op == "list-users": r = {"Users": [out_user(u) for u in st["users"].values()]}
+elif op == "list-users-in-group":
+    g = opt("--group-name")
+    if g not in st["groups"]: die("ResourceNotFoundException) Group not found")
+    r = {"Users": [out_user(u) for u in st["users"].values() if g in u["groups"]]}
+elif op == "admin-get-user":
+    u = user(opt("--username")); x = out_user(u); x["UserAttributes"] = x.pop("Attributes"); r = x
+elif op == "admin-create-user":
+    e = opt("--username")
+    if any(u["email"] == e for u in st["users"].values()): die("UsernameExistsException) An account with the given email already exists.")
+    s = str(uuid.uuid4()); st["users"][s] = {"Username": s, "sub": s, "email": e, "Enabled": True, "UserStatus": "FORCE_CHANGE_PASSWORD", "groups": []}
+    attrs = opt("--user-attributes", True)
+    assert f"Name=email,Value={e}" in attrs and "Name=email_verified,Value=true" in attrs, attrs
+    save(); r = {"User": out_user(st["users"][s])}
+elif op == "admin-add-user-to-group":
+    u = user(opt("--username")); g = opt("--group-name")
+    if g not in st["groups"]: die("ResourceNotFoundException) Group not found")
+    if g not in u["groups"]: u["groups"].append(g)
+    save()
+elif op == "admin-remove-user-from-group":
+    u = user(opt("--username")); g = opt("--group-name"); u["groups"] = [x for x in u["groups"] if x != g]; save()
+elif op == "admin-list-groups-for-user":
+    u = user(opt("--username")); r = {"Groups": [{"GroupName": g} for g in u["groups"]]}
+elif op == "admin-disable-user": user(opt("--username"))["Enabled"] = False; save()
+elif op == "admin-enable-user": user(opt("--username"))["Enabled"] = True; save()
+elif op == "admin-user-global-sign-out": user(opt("--username"))
+elif op == "admin-delete-user":
+    u = user(opt("--username")); del st["users"][u["sub"]]; save()
+elif op == "create-group":
+    g = opt("--group-name")
+    if g in st["groups"]: die("GroupExistsException) A group with the name already exists.")
+    st["groups"][g] = opt("--description") or ""; save(); r = {"Group": {"GroupName": g}}
+elif op == "update-group":
+    g = opt("--group-name")
+    if g not in st["groups"]: die("ResourceNotFoundException) Group not found")
+    st["groups"][g] = opt("--description") or ""; save(); r = {"Group": {"GroupName": g}}
+elif op == "delete-group":
+    g = opt("--group-name")
+    if g not in st["groups"]: die("ResourceNotFoundException) Group not found")
+    del st["groups"][g]
+    for u in st["users"].values(): u["groups"] = [x for x in u["groups"] if x != g]
+    save()
+else: die(f"mock: unsupported {svc} {op}", 2)
+print(json.dumps(r))

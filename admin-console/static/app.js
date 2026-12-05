@@ -72,7 +72,7 @@ function confirmDlg(title, body, okLabel = "OK", { danger = false, requireText =
   $("#dlgCancel").hidden = notice;
   if (requireText) {
     const inp = h("input", { autocomplete: "off", "aria-describedby": "dlgReqHint", spellcheck: "false" });
-    const hint = h("span", { id: "dlgReqHint", class: "muted small" }, `確認のため ${requireText} と入力します`);
+    const hint = h("span", { id: "dlgReqHint", class: "muted small" }, `確認のため ${requireText} と入力してください`);
     const sync = () => { ok.disabled = inp.value.trim().toLowerCase() !== requireText.toLowerCase(); };
     inp.addEventListener("input", sync);
     inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); if (!ok.disabled) ok.click(); } });
@@ -260,7 +260,7 @@ function drawHome() {
     h("span", { class: "who", title: x.email }, x.email + (x.deleted ? "（削除済み）" : "")),
     h("span", { class: "track", "aria-hidden": "true" }, h("span", { class: "fill", "data-w": tmax ? (x.cents / tmax) * 100 : 0 })),
     h("span", { class: "val" }, usd(x.cents)))) : [h("li", { class: "empty" }, "今月の利用はまだありません。")]));
-  $("#topMore").textContent = u.activeMonth > top.length ? `ほか ${u.activeMonth - top.length} 人。全員の金額は「利用料」で見られます。` : "";
+  $("#topMore").textContent = u.activeMonth > top.length ? `ほかに ${u.activeMonth - top.length} 人が使っています。全員の金額は「利用料」で見られます。` : "";
   for (const f of $$("#topUsers .fill")) f.style.width = Math.max(Number(f.dataset.w), 0.5) + "%";
   // グループ別
   const gs = [...d.groups].sort((a, b) => (b.usage.monthly || 0) - (a.usage.monthly || 0));
@@ -395,7 +395,7 @@ function drawUsers() {
   for (const th of $$("#userTable th[aria-sort]")) th.setAttribute("aria-sort", $("button", th).dataset.sort === S.userSort ? "descending" : "none");
   if (!rows.length) {
     $("#userRows").replaceChildren(h("tr", {}, h("td", { colspan: 9, class: "empty" },
-      f ? "条件に合うユーザーはいません。絞り込みを変えてください。" : "ユーザーがいません。「ユーザーを追加」から登録します。")));
+      f ? "条件に合うユーザーはいません。絞り込みを変えてください。" : "ユーザーがいません。「ユーザーを追加」から登録してください。")));
     return;
   }
   $("#userRows").replaceChildren(...rows.map((u) => {
@@ -460,7 +460,7 @@ async function toggleUser(btn, u, enable) {
 async function deleteUser(btn, u) {
   const body = h("div", {},
     h("p", {}, `${u.email} を Cognito から削除します。元に戻せません。この人の個人の上限も削除します。`),
-    h("p", { class: "muted small" }, "一時的に止めたいだけなら「無効化」を使います。これまでの利用額の記録はゲートウェイに残ります。"));
+    h("p", { class: "muted small" }, "一時的に止めたいだけなら「無効化」を使ってください。これまでの利用額の記録はゲートウェイに残ります。"));
   if (!(await confirmDlg("ユーザーを削除", body, "削除する", { danger: true, requireText: u.email }))) return;
   await guard(btn, async () => {
     const r = await api("DELETE", `users/${encodeURIComponent(u.username)}`);
@@ -473,7 +473,7 @@ $("#addUser").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const email = f.email.value.trim();
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { fieldError(f.email, "メールアドレスの形で入力します（例: yamada@example.co.jp）"); return; }
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { fieldError(f.email, "メールアドレスの形で入力してください（例: yamada@example.co.jp）"); return; }
   fieldError(f.email, null);
   const groups = $$(".groupChecks input:checked", f).map((i) => i.value);
   if (!(await confirmAdminGrant(email, [], groups))) return;
@@ -547,7 +547,7 @@ function drawGroups() {
   const focused = document.activeElement && document.activeElement.id;
   const stateTags = (now, saved, live) => [
     !sameModels(now, saved) ? h("span", { class: "tag chg" }, "未保存") : "",
-    dep && sameModels(now, saved) && !sameModels(saved, live) ? h("span", { class: "tag pend", title: "保存済みですが、まだ利用者に届いていません。「反映（デプロイ）」で届けます" }, "反映待ち") : "",
+    dep && sameModels(now, saved) && !sameModels(saved, live) ? h("span", { class: "tag pend", title: "保存済みですが、まだ利用者に届いていません。「反映（デプロイ）」で届けてください" }, "反映待ち") : "",
   ];
   const redraw = () => drawPolicies();
   const rows = g.groups.map((gr) => {
@@ -570,8 +570,8 @@ function drawGroups() {
       h("td", {},
         modelBoxes(`gm-${gr.name}`, `${gr.name} の使えるモデル`, now, (ms) => { setGroupModels(gr.name, ms); redraw(); }, locked),
         h("div", { class: "modelnote" }, ...stateTags(now, saved, live),
-          !now.length ? h("span", { class: "ferr" }, "モデルを1つ以上選びます") : "",
-          locked ? h("span", { class: "muted small" }, "グループ以外の条件があるため、下の「判定の順番」で変えます") :
+          !now.length ? h("span", { class: "ferr" }, "モデルを1つ以上選んでください") : "",
+          locked ? h("span", { class: "muted small" }, "グループ以外の条件があるため、下の「判定の順番」で変えてください") :
             !row ? h("span", { class: "muted small" }, "既定と同じ") :
               [others.length ? h("span", { class: "muted small" }, `${others.join(", ")} と共通の設定（変えると、このグループだけの設定になります）`) : "",
                 h("button", { class: "link", type: "button", "aria-label": `${gr.name} のモデルを既定と同じにする`, onclick: () => { clearGroupModels(gr.name); redraw(); } }, "既定に戻す")])),
@@ -579,7 +579,7 @@ function drawGroups() {
       ...PERIODS.map((p) => h("td", { class: "num" }, usd(gr.usage[p] || 0))),
       h("td", { class: "actions" },
         h("button", { class: "ghost", type: "button", "aria-label": `${gr.name} の上限を設定`, onclick: () => gotoLimit("rbac_group", gr.name) }, "上限"),
-        block ? h("span", { class: "blocked", title: "削除するには先にこれを解消します" }, `削除不可：${block}`)
+        block ? h("span", { class: "blocked", title: "削除するには先にこれを解消してください" }, `削除不可：${block}`)
           : h("button", { class: "ghost danger", type: "button", "aria-label": `${gr.name} を削除`, onclick: (e) => deleteGroup(e.currentTarget, gr) }, "削除")));
   });
   // 既定のモデル（どのグループにも入っていない人と、個別の設定がないグループの人）
@@ -589,7 +589,7 @@ function drawGroups() {
     h("td", {}, h("div", { class: "strong" }, "既定のモデル"), h("div", { class: "muted small" }, "グループに入っていない人と、個別の設定がないグループの人")),
     h("td", { class: "num muted" }, "—"),
     h("td", {}, modelBoxes("gm-default", "既定のモデル", base.models, (ms) => { base.models = ms; redraw(); }),
-      h("div", { class: "modelnote" }, ...stateTags(base.models, baseSaved.models, baseLive), !base.models.length ? h("span", { class: "ferr" }, "モデルを1つ以上選びます") : "")),
+      h("div", { class: "modelnote" }, ...stateTags(base.models, baseSaved.models, baseLive), !base.models.length ? h("span", { class: "ferr" }, "モデルを1つ以上選んでください") : "")),
     h("td", { class: "small muted" }, "全社の既定値"), h("td"), h("td"), h("td"), h("td")));
   if (Object.keys(g.ungrouped || {}).length) {
     rows.push(h("tr", { class: "muted" }, h("td", {}, "グループの記録なし"), h("td", {}), h("td", {}), h("td", {}),
@@ -615,13 +615,13 @@ $("#addGroup").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const name = f.name.value.trim();
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) { fieldError(f.name, "英数字で始め、英数字と . _ - だけを使います（64文字以内）"); return; }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) { fieldError(f.name, "英数字で始め、英数字と . _ - だけを使ってください（64文字以内）"); return; }
   fieldError(f.name, null);
   const models = $$(".modelChecks input:checked", f).map((i) => i.value);
-  if (models.length && isDirty()) { showError("モデルに未保存の変更があります。先に「保存」か「変更を取り消す」をしてから、モデルを選んでグループを追加します（モデルを選ばずに追加して、あとで表で選ぶこともできます）。"); return; }
+  if (models.length && isDirty()) { showError("モデルに未保存の変更があります。先に「保存」か「変更を取り消す」をしてから、モデルを選んでグループを追加してください（モデルを選ばずに追加して、あとで表で選ぶこともできます）。"); return; }
   await guard($("button[type=submit]", f), async () => {
     const r = await api("POST", "groups", { name, description: f.description.value, models: models.length ? models : null });
-    toast(models.length ? `${name} を追加し、モデルを保存しました。利用者に届けるには「反映（デプロイ）」を実行します` : `${name} を追加しました`); showWarn(r);
+    toast(models.length ? `${name} を追加し、モデルを保存しました。利用者に届けるには「反映（デプロイ）」を実行してください` : `${name} を追加しました`); showWarn(r);
     f.reset();
     await renderGroups();
   });
@@ -675,10 +675,10 @@ function drawTags() {
       h("td", { class: "actions" },
         h("button", { class: "ghost", type: "button", "aria-label": `${t.label} の1人あたりの上限を設定`, onclick: () => gotoLimit("tag", t.name) }, "上限"),
         h("button", { class: "ghost", type: "button", "aria-label": `${t.label} の目安と表示名を変更`, onclick: () => editTag(t) }, "編集"),
-        block ? h("span", { class: "blocked", title: "削除するには先にこれを解消します" }, `削除不可：${block}`)
+        block ? h("span", { class: "blocked", title: "削除するには先にこれを解消してください" }, `削除不可：${block}`)
           : h("button", { class: "ghost danger", type: "button", "aria-label": `${t.label} を削除`, onclick: (e) => deleteTag(e.currentTarget, t) }, "削除")));
   });
-  $("#tagRows").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 8, class: "empty" }, "部署がありません。「部署を追加」から、まずいちばん上の部署（例: 営業部）を作ります。"))]));
+  $("#tagRows").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 8, class: "empty" }, "部署がありません。「部署を追加」から、まずいちばん上の部署（例: 営業部）を作ってください。"))]));
   for (const m of $$("#tagRows .meter span")) m.style.width = m.dataset.pct + "%";
   // 段の深さに応じて字下げする（CSP のため style 属性ではなく JS で設定）
   for (const tr of $$("#tagRows tr[data-depth]")) tr.cells[0].style.paddingLeft = (12 + Number(tr.dataset.depth) * 22) + "px";
@@ -694,14 +694,14 @@ async function editTag(t) {
   const body = h("div", {},
     h("label", { class: "confirm" }, "表示名", label),
     h("label", { class: "confirm" }, "今月の目安（ドル）", budget),
-    h("p", { class: "muted small" }, "目安は部署の合計の目安です。超えても利用は止まりません。止めたいときは「上限」で1人あたりの上限を設定します。"));
+    h("p", { class: "muted small" }, "目安は部署の合計の目安です。超えても利用は止まりません。止めたいときは「上限」で1人あたりの上限を設定してください。"));
   if (!(await confirmDlg(`${tagLabel(t.name)} を編集`, body, "保存"))) return;
   let cents = null;
   if (budget.value.trim()) {
     cents = dollarsToCents(budget.value);
-    if (cents === null) { showError("目安はドルの金額を小数2桁までで入れます（例: 500 や 120.50）"); return; }
+    if (cents === null) { showError("目安はドルの金額で、小数2桁まで入れてください（例: 500 や 120.50）"); return; }
   }
-  if (!label.value.trim()) { showError("表示名を入れます"); return; }
+  if (!label.value.trim()) { showError("表示名を入れてください"); return; }
   await guard(null, async () => {
     await api("POST", `tags/${encodeURIComponent(t.name)}`, { label: label.value.trim(), budget: cents });
     toast(`${label.value.trim()} を保存しました`);
@@ -726,12 +726,12 @@ $("#addTag").addEventListener("submit", async (e) => {
   const f = e.target;
   for (const n of ["label", "id", "budget"]) fieldError(f[n], null);
   const label = f.label.value.trim(), id = f.id.value.trim().toLowerCase();
-  if (!label) { fieldError(f.label, "表示名を入れます（例: 営業部）"); return; }
-  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id)) { fieldError(f.id, "英小文字・数字・- で、英小文字か数字で始めます（例: sales, sales-1）"); return; }
+  if (!label) { fieldError(f.label, "表示名を入れてください（例: 営業部）"); return; }
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id)) { fieldError(f.id, "英小文字・数字・- を使い、英小文字か数字で始めてください（例: sales, sales-1）"); return; }
   let budget = null;
   if (f.budget.value.trim()) {
     budget = dollarsToCents(f.budget.value);
-    if (budget === null) { fieldError(f.budget, "ドルの金額を小数2桁までで入れます（例: 500）"); return; }
+    if (budget === null) { fieldError(f.budget, "ドルの金額で、小数2桁まで入れてください（例: 500）"); return; }
   }
   await guard($("button[type=submit]", f), async () => {
     await api("POST", "tags", { parent: f.parent.value || null, label, id, budget });
@@ -776,11 +776,11 @@ function draftProblems() {
   const known = new Set(S.policies.knownGroups);
   return S.draft.map((p) => {
     const errs = [], warns = [];
-    if (!p.models.length) errs.push("モデルを1つ以上選びます");
-    if (!p.all && !p.groups.length) errs.push("対象グループを入力します");
+    if (!p.models.length) errs.push("モデルを1つ以上選んでください");
+    if (!p.all && !p.groups.length) errs.push("対象グループを入力してください");
     if (!p.all && p.groups.some((g) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(g))) errs.push("グループ名は英数字と . _ - だけです");
     const unknown = p.groups.filter((g) => !known.has(g));
-    if (unknown.length) warns.push(`Cognito にないグループ: ${unknown.join(", ")}（綴りを確認。これから作るなら このままで可）`);
+    if (unknown.length) warns.push(`Cognito にないグループ: ${unknown.join(", ")}（綴りを確かめてください。これから作るグループなら、このままで構いません）`);
     return { errs, warns };
   });
 }
@@ -856,7 +856,7 @@ $("#savePolicies").addEventListener("click", async (e) => {
   const gc = groupChanges();
   const changes = draftChanges();
   const body = h("div", {},
-    h("p", {}, "次の内容で保存します。保存しただけでは利用者に届きません。届けるには、このあと「反映（デプロイ）」を実行します。"),
+    h("p", {}, "次の内容で保存します。保存しただけでは利用者に届きません。届けるには、このあと「反映（デプロイ）」を実行してください。"),
     gc.length ? h("ul", { class: "changes" }, ...gc.map((c) => h("li", {}, h("span", { class: "strong" }, c.name), `: ${c.before.map(modelLabel).join(", ") || "なし"} → ${c.after.map(modelLabel).join(", ")}`))) : "",
     h("details", { class: "rule" }, h("summary", {}, "行の変更として見る"),
       h("ul", { class: "changes" }, ...changes.map((c) => h("li", {}, h("span", { class: "tag chg" }, c.kind), " ", c.text)))));
@@ -868,7 +868,7 @@ $("#savePolicies").addEventListener("click", async (e) => {
     S.draftBase = null; S.draft = null;
     await loadPolicies();
     drawPolicies();
-    toast("保存しました。利用者に届けるには「反映（デプロイ）」を実行します");
+    toast("保存しました。利用者に届けるには「反映（デプロイ）」を実行してください");
   });
 });
 
@@ -920,8 +920,8 @@ function reportTagLabel(name, all) {
 async function runReport(btn) {
   const f = $("#reportForm");
   fieldError(f.end, null);
-  if (!f.start.value || !f.end.value) { fieldError(f.end, "開始日と終了日を入れます"); return; }
-  if (f.end.value < f.start.value) { fieldError(f.end, "終了日は開始日と同じか後にします"); return; }
+  if (!f.start.value || !f.end.value) { fieldError(f.end, "開始日と終了日を入れてください"); return; }
+  if (f.end.value < f.start.value) { fieldError(f.end, "終了日は開始日と同じ日か、それより後にしてください"); return; }
   // 送信した時点の値で固定する（待っている間にフォームを変えても、結果と期間・CSV 名がずれないように）
   const sel = { start: f.start.value, end: f.end.value, endEx: addDays(f.end.value, 1), mode: f.by.value };
   if ((new Date(sel.endEx) - new Date(sel.start)) / 86400000 > 31) { fieldError(f.end, "一度に集計できるのは31日までです"); return; }
@@ -1030,7 +1030,7 @@ function drawLimits() {
     .sort((a, b) => order[scopeKind(a)] - order[scopeKind(b)] || scopeName(a).localeCompare(scopeName(b)) || PERIODS.indexOf(a.period) - PERIODS.indexOf(b.period));
   const empty = S.limits.limits.length
     ? "条件に合う上限はありません。"
-    : "上限は1件も登録されていません。今は全員が無制限です。上のフォームで、まず全社の既定値を設定します。";
+    : "上限は1件も登録されていません。今は全員が無制限です。上のフォームで、まず全社の既定値を設定してください。";
   $("#limitRows").replaceChildren(...(rows.length ? rows.map((l) => h("tr", {},
     h("td", {}, scopeType(l)), h("td", { class: "strong" }, scopeName(l)), h("td", {}, PERIOD_JA[l.period]),
     h("td", { class: "num" }, limitText(l.amount)), h("td", { class: "small muted" }, fmtTime(l.updated_at)),
@@ -1054,11 +1054,11 @@ $("#limitForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const type = f.type.value;
-  if (type !== "organization" && !f.target.value) { fieldError(f.target, "対象を選びます"); return; }
+  if (type !== "organization" && !f.target.value) { fieldError(f.target, "対象を選んでください"); return; }
   let amount = null;
   if (!f.unlimited.checked) {
     amount = dollarsToCents(f.dollars.value);
-    if (amount === null) { fieldError(f.dollars, "ドルの金額を小数2桁までで入れます（例: 100 や 12.50）。無制限にするなら「上限なしにする」"); return; }
+    if (amount === null) { fieldError(f.dollars, "ドルの金額で、小数2桁まで入れてください（例: 100 や 12.50）。無制限にするなら「上限なしにする」を選んでください"); return; }
   }
   fieldError(f.dollars, null);
   const scope = type === "organization" ? { type } : type === "user" ? { type, user_id: f.target.value } : { type: "rbac_group", rbac_group_id: f.target.value };
@@ -1119,7 +1119,7 @@ function drawApplyDiff() {
   if (running) { head = "反映を実行中です"; sub = "終わるまで10〜15分かかります。この画面を離れても続きます。"; cls = "run"; }
   else if (!pol.deployed) { head = "反映の記録がありません"; sub = "この管理画面からまだ一度も反映していないため、利用者に今どのモデルが届いているか分かりません。反映すると、下の「反映後」の内容が届き、記録が残ります。"; cls = "warn"; }
   else if (pol.pending) { head = orderOnly ? "利用者にまだ届いていない変更があります" : `利用者にまだ届いていない変更が ${changed.length} 件あります`; sub = `保存はしてありますが、反映するまで利用者のモデルは前回の反映（${fmtTime(pol.deployedAt)}）のままです。`; cls = "warn"; }
-  else { head = "保存済みの変更は、すべて利用者に届いています"; sub = `前回の反映: ${fmtTime(pol.deployedAt)}。モデルを変えるときは「グループとモデル」の画面から始めます。`; cls = "ok"; }
+  else { head = "保存済みの変更は、すべて利用者に届いています"; sub = `前回の反映: ${fmtTime(pol.deployedAt)}。モデルを変えるときは「グループとモデル」の画面から始めてください。`; cls = "ok"; }
   const hd = $("#applyHead");
   hd.textContent = head; hd.className = "apply-head " + cls;
   $("#applySub").textContent = sub;
@@ -1198,7 +1198,7 @@ async function pollApply() {
   const res = $("#applyResult");
   // 前回の反映のあとに保存した変更があるときは、前回の「終わりました」は出さない（見出しが最新の状態を示す）
   if (r.state === "ok" && !(S.policies && S.policies.pending)) res.replaceChildren(h("div", { class: "msg ok" }, `反映が終わりました（${fmtTime(r.finished)}）。利用者には、次のトークン更新（最大1時間）で新しいモデル設定が届きます。`));
-  else if (r.state === "ng") res.replaceChildren(h("div", { class: "msg err" }, "反映に失敗しました。利用者の設定は前のままです。下の実行ログの NG の行を見て直し、もう一度反映します。"));
+  else if (r.state === "ng") res.replaceChildren(h("div", { class: "msg err" }, "反映に失敗しました。利用者の設定は前のままです。下の実行ログの NG の行を見て直してから、もう一度反映してください。"));
   else if (r.state === "running") res.replaceChildren(h("div", { class: "msg run" }, `${fmtTime(r.started)} に開始しました。`));
   else res.replaceChildren();
   if (was === "running" && r.state !== "running") { await loadPolicies(); if (S.tab === "apply") drawApplyDiff(); }

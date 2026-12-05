@@ -1,0 +1,6 @@
+# テストを動かすと作られるもの
+.bin/
+gw/
+console.out
+mock-state.json
+mock.log

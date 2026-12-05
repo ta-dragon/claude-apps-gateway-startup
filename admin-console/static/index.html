@@ -91,7 +91,7 @@
     <tbody id="userRows"></tbody>
   </table>
   </div>
-  <p class="muted small note">利用額は定価ベースの概算です。今日は 9:00 JST、今週は月曜 9:00 JST、今月は1日 9:00 JST に 0 に戻ります。グループの変更と無効化は、本人の次のトークン更新（最大1時間）で効きます。</p>
+  <p class="muted small note">利用額は定価ベースの概算です。今日は 9:00 JST、今週は月曜 9:00 JST、今月は1日 9:00 JST に 0 に戻ります。グループの変更と無効化は本人の次のトークン更新（最大1時間）で効きます。</p>
 </section>
 
 <section id="tab-groups" class="tab" role="tabpanel" aria-labelledby="t-groups" hidden>
@@ -119,7 +119,7 @@
     <button id="resetPolicies" class="ghost" type="button">変更を取り消す</button>
     <button id="savePolicies" type="button">保存</button>
   </div>
-  <p class="muted small note">上限の「—」は未設定で、全社の既定値が効きます。グループの利用額は、その日に所属していたメンバーの合計です（複数のグループに入っている人は、それぞれに数えます）。モデルの保存は gateway.yaml.template の managed.policies を書き換えます（元のファイルは data/backups に控えます）。</p>
+  <p class="muted small note">上限の「—」は未設定で、全社の既定値が効きます。グループの利用額は、その日に所属していたメンバーの合計です（複数のグループに入っている人は、それぞれに数えます）。モデルを保存すると、gateway.yaml.template の managed.policies を書き換えます（元のファイルは data/backups に控えます）。</p>
   <details id="orderBox" class="card order">
     <summary>判定の順番（2つ以上のグループに入っている人のモデル）</summary>
     <p class="lead">2つ以上のグループに入っている人は、上の行から順に見て、最初に当てはまった行のモデルを使います。どの行にも当てはまらない人は、最後の「グループに入っていない人」のモデルを使います。上の表で変えた内容もここに出ます。</p>
@@ -154,7 +154,7 @@
   </table>
   </div>
   <p id="tagInfo" class="muted small note"></p>
-  <p class="muted small note">「1人あたりの上限」は部署の一人ひとりに効き、超えた人だけが止まります（個人の上限があればそちらが優先、複数あれば一番厳しいもの）。「今月の目安」は部署の合計の目安で、超えても止まりません。80% を超えると黄色、100% を超えると赤で表示します。上の部署の金額には、その下のすべての部署の人の分も含みます。所属を変えると、変えた日以降の利用から新しい部署に数えます。</p>
+  <p class="muted small note">「1人あたりの上限」は部署の一人ひとりに効き、超えた人だけが止まります（個人の上限があればそちらを優先し、部署やグループの上限が複数あれば一番厳しいものが効きます）。「今月の目安」は部署の合計の目安で、超えても止まりません。80% を超えると黄色、100% を超えると赤で表示します。上の部署の金額には、その下のすべての部署の人の分も含みます。所属を変えると、変えた日以降の利用から新しい部署に数えます。</p>
 </section>
 
 <section id="tab-report" class="tab" role="tabpanel" aria-labelledby="t-report" hidden>
@@ -171,7 +171,7 @@
     <label>終了日 <input name="end" type="date"></label>
     <button type="submit">集計</button>
     <button id="csv" type="button" class="ghost" disabled>CSV を保存</button>
-    <p class="muted small">日付は UTC の日です（その日の 9:00 JST から翌日 9:00 JST まで）。一度に集計できるのは31日までです。定価ベースの概算なので、確定額は AWS の請求で確認します。</p>
+    <p class="muted small">日付は UTC の日です（その日の 9:00 JST から翌日 9:00 JST まで）。一度に集計できるのは31日までです。定価ベースの概算なので、確定額は AWS の請求で確認してください。</p>
   </form>
   <p id="reportInfo" class="muted"></p>
   <div class="scroll">
@@ -219,7 +219,7 @@
     <p id="applySub" class="muted"></p>
     <div id="applyResult"></div>
     <ol id="applySteps" class="steps" aria-label="モデル設定が利用者に届くまで">
-      <li data-step="edit"><span class="stepname">グループの画面で、使えるモデルを変える</span><span class="stepnote">変えただけでは下書きです。</span></li>
+      <li data-step="edit"><span class="stepname">「グループとモデル」の画面で、使えるモデルを変える</span><span class="stepnote">変えただけでは下書きです。</span></li>
       <li data-step="save"><span class="stepname">「保存」を押す</span><span class="stepnote">設定ファイルに書くだけで、利用者にはまだ届きません。</span></li>
       <li data-step="apply"><span class="stepname">この画面で「反映する」を押す</span><span class="stepnote">10〜15分かかります。終わると、各利用者の次のトークン更新（最大1時間）で届きます。</span></li>
     </ol>

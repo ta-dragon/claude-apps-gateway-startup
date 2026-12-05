@@ -1,0 +1,321 @@
+# gateway.yaml.template — Claude apps gateway config for the AWS / Bedrock worked example.
+#
+# This file is COMMITTED. `stamp-config.sh` substitutes the build-time
+# double-at placeholders below with real literal values (from deploy inputs) to
+# produce `gateway.yaml`, which the Dockerfile COPYs into the image. Baking (vs. mounting)
+# for why config is baked into the image on ECS rather than mounted as a secret file.
+#
+# Two kinds of placeholder appear here, and they are resolved at DIFFERENT times:
+#
+#   double-at  (PUBLIC_URL, AWS_REGION, ...) — BUILD time. Replaced by
+#               stamp-config.sh before `docker build`. These are non-secret values
+#               known at deploy and rarely changed (public_url, region, issuer,
+#               client_id, email domains). Baking them means the image is
+#               per-environment by design (baked config = one image per environment).
+#
+#   dollar-brace  ${NAME} — BOOT time. Expanded by the gateway itself when it reads
+#               the file. Used for exactly two categories: secrets (never committed)
+#               and values that don't exist until the deploy creates them (the RDS
+#               endpoint + generated DB credentials). stamp-config.sh leaves these
+#               untouched.
+#
+# Run the gateway with:  claude gateway --config /etc/claude/gateway.yaml
+# Operational log verbosity is the CLAUDE_GATEWAY_LOG_LEVEL env var
+# (info | warn | error; default info). It never affects audit events.
+
+listen:
+  host: 0.0.0.0
+  port: 8080
+  # The externally visible HTTPS origin. The gateway builds its OIDC redirect_uri
+  # and discovery doc ONLY from this — never from X-Forwarded-* (those are
+  # client-spoofable). Must resolve to PRIVATE IPs only on developer machines, or
+  # `/login` rejects it. Here it is the internal ALB's hostname.
+  public_url: @@PUBLIC_URL@@
+  # The ALB terminates TLS (bring-your-own ACM cert), so the gateway speaks plain
+  # HTTP behind it — no `tls:` block. Trust X-Forwarded-For only from the ALB so
+  # real client IPs surface for per-IP rate limits and audit. Set to the ALB
+  # subnet CIDRs (the private-subnet ranges the ALB ENIs live in).
+  # trusted_proxies:
+  #   - 10.0.0.0/8
+
+oidc:
+  # All three below are non-secret, known at deploy, and rarely change → baked.
+  issuer: @@OIDC_ISSUER@@
+  client_id: @@OIDC_CLIENT_ID@@
+  client_secret: ${OIDC_CLIENT_SECRET}   # the one secret in this block (env-injected)
+  allowed_email_domains: [@@ALLOWED_EMAIL_DOMAINS@@]
+  scopes: [openid, email, profile]   # 追加
+  groups_claim: "cognito:groups"     # 追加
+  scopes: [openid, email, profile]
+  groups_claim: "cognito:groups"
+  # Amazon Cognito: offline_access is not a Cognito scope, so the FIRST /login fails
+  # with invalid_scope until you uncomment the override below (the app client must
+  # allow all three scopes; Cognito rejects any it doesn't). Unlike Google, Cognito
+  # still returns a refresh token on every authorization_code grant (its lifetime is
+  # an app-client setting), so session.ttl_hours below stays at 1:
+  # https://docs.aws.amazon.com/cognito/latest/developerguide/token-endpoint.html
+  # scopes: [openid, email, profile]
+  # Per-IdP notes — uncomment what your provider needs:
+  #   Okta (org server https://example.okta.com): id_token omits email/groups →
+  #     userinfo_fallback: true
+  #   Okta (custom server .../oauth2/default): emits claims directly, no fallback.
+  #   Microsoft Entra: issuer https://login.microsoftonline.com/<tenant>/v2.0 ;
+  #     groups arrive as Object IDs (GUIDs) — match on those, or use App Roles
+  #     with `groups_claim: roles`.
+  #   Keycloak / Dex behind corporate PKI: set `ca_cert_pem:`; lightweight access
+  #     tokens need `userinfo_fallback: true`.
+  # userinfo_fallback: true
+  # Google-only: stamp-config.sh auto-fills the block below when the issuer is
+  # accounts.google.com (Google rejects the default `offline_access` scope; refresh
+  # tokens come from access_type=offline + prompt=consent instead). Non-Google
+  # issuers stamp to nothing here and keep the default scopes.
+@@OIDC_GOOGLE_BLOCK@@
+
+session:
+  jwt_secret: ${GATEWAY_JWT_SECRET}   # >= 32 bytes, e.g. `openssl rand -base64 32`
+  # Bearer token lifetime. Default 1h is the secure choice: it assumes the IdP
+  # issues refresh tokens (offline_access, in the default scopes), so the CLI
+  # renews silently AND a disabled user loses access within <= 1h on the next
+  # failed refresh.
+  ttl_hours: 1
+  # Refresh-token recipes by IdP:
+  #   Okta / Entra: default `offline_access` scope suffices.
+  #   Google: ignores offline_access — set, in the oidc block:
+  #     scopes: [openid, profile, email]
+  #     extra_auth_params: { access_type: offline, prompt: consent }
+  #   Cognito: drop offline_access (see the oidc block) — refresh tokens come from
+  #     the authorization_code grant regardless, so leave ttl_hours at 1.
+  # Opt-out: ONLY if your IdP can't issue refresh tokens, raise ttl_hours to 8-12
+  # (no silent renewal otherwise) — deprovisioning then lags by that TTL.
+
+store:
+  # Credentials are split OUT of the URL (store.username/password take precedence
+  # over any creds in the URL) so they stay in the RDS-generated secret. The host
+  # is a deploy-created fact, so it's an env var, not baked; the db-name is baked.
+  postgres_url: postgres://${DB_HOST}:5432/@@DB_NAME@@?sslmode=require
+  username: ${DB_USER}
+  password: ${DB_PASSWORD}
+  # max_connections: 5   # keep replicas x this below RDS max_connections
+
+upstreams:
+  - provider: bedrock
+    region: @@AWS_REGION@@
+    auth: {}                 # AWS default credential chain → the ECS task role
+@@BEDROCK_ASSUME_ROLE_BLOCK@@
+    # FIPS / VPC-endpoint override:
+    # base_url: https://bedrock-runtime-fips.@@AWS_REGION@@.amazonaws.com
+  # Multi-upstream failover (provisioned-throughput → on-demand → second region).
+  # Give each a distinct `name:`. On 2.1.198+ the gateway fails over on 5xx, 429,
+  # 401, 403, 404, and timeout — so an upstream that hasn't enabled a model (404)
+  # falls through to one that has; other 4xx (a bad request) does not. (Pre-2.1.198
+  # returned the first 404 to the client instead of trying later upstreams.)
+  # With PER_DEVELOPER_ATTRIBUTION=true, copy the assume_role block stamped above
+  # into every Bedrock upstream you add: one without it signs with the task role,
+  # which then has no Bedrock grant.
+  # - name: bedrock-pt
+  #   provider: bedrock
+  #   region: @@AWS_REGION@@
+  #   auth: {}
+  # - name: bedrock-od
+  #   provider: bedrock
+  #   region: us-west-2
+  #   auth: {}
+  # (with a matching `models:` block mapping the PT ARN to bedrock-pt)
+  #
+  # Claude Platform on AWS (anthropicAws) — an alternative AWS-native upstream,
+  # distinct from Bedrock: it serves the first-party Anthropic API on AWS at
+  # aws-external-anthropic.<region>.api.aws, uses first-party model IDs, honors
+  # anthropic-beta headers, and serves count_tokens — none of Bedrock's translation
+  # applies. Requires CLAUDE_VERSION >= 2.1.198 (earlier gateways reject the provider
+  # at boot). It runs in a SEPARATE AWS account and signs SigV4 for its own service
+  # name (aws-external-anthropic), so the Bedrock-scoped task role does NOT authorize
+  # it — use an API key, or grant the task role access to that service:
+  # - provider: anthropicAws
+  #   region: @@AWS_REGION@@
+  #   workspace_id: wrkspc_...        # required; sent as a header on every request
+  #   auth:
+  #     api_key: ${ANTHROPIC_AWS_API_KEY}   # sent as x-api-key
+  #   # OR SigV4 via the AWS default credential chain: auth: {}
+  # (the built-in catalog routes here with no `models:` block, since it resolves
+  #  first-party model IDs; if you curate `models:`, key the entry `anthropicAws:`)
+
+telemetry:
+  # Forwards to an ADOT collector sidecar running in the same Fargate task. The
+  # collector receives OTLP on localhost:4318 and relays to CloudWatch's native
+  # OTLP metrics endpoint using SigV4 via the task role — no bearer token or API
+  # key to manage or rotate.
+  # Telemetry turns on only when forward_to AND listen.public_url are both set;
+  # the gateway then pushes OTEL_* env to clients (one-time client approval dialog).
+  forward_to:
+    # No /v1/metrics suffix: the gateway appends the OTLP-standard signal path
+    # itself (like any OTLP HTTP exporter), so a base URL that already ends in
+    # /v1/metrics gets it doubled and 404s — see gotchas.md.
+    - url: http://localhost:4318
+      # Default is metrics-only. Metrics are aggregate counters (tokens, requests,
+      # latency, model, user identity). logs/traces carry sensitive data and should
+      # only be enabled on destinations with appropriate access controls.
+      metrics: true
+
+# Explicit model catalog (see `models:` at the bottom) instead of the built-in
+# one, so every model maps to a GLOBAL inference profile and no region-specific
+# us.* default can leak in. `availableModels` below is the picker allowlist —
+# align it with the models you've enabled access for; enforced server-side at
+# /v1/messages, so a patched client can't bypass it.
+auto_include_builtin_models: false
+managed:
+  policies:
+    # 開発の中心メンバーと管理者: 全モデル
+    - match: { groups: [claude-power, claude-admins] }
+      code:
+        availableModels: [claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5]
+        enforceAvailableModels: true
+    # 一般利用者: Sonnet と Haiku
+    - match: { groups: [claude-standard] }
+      code:
+        availableModels: [claude-sonnet-5-5, claude-haiku-5-5]
+        enforceAvailableModels: true
+    # グループ未設定の人: Haiku のみ（設定漏れ時の安全策）
+    # desktop: はここ（全員共通の基本ポリシー）に書くと、上の2つのポリシーにも引き継がれる
+    - match: {}
+      code:
+        availableModels: [claude-haiku-5-5]
+        enforceAvailableModels: true
+        parentSettingsBehavior: merge
+      desktop:
+        modelDiscoveryEnabled: false        # モデル一覧は availableModels だけを使う
+        isClaudeCodeForDesktopEnabled: true # Code タブを表示
+        desktopHome: standard               # Chat・Cowork を含む通常のホーム画面
+        banner: { enabled: true, text: "社内ゲートウェイ経由で利用中です" }
+
+admin:
+  write_keys:
+    - { id: ops, key: "${GATEWAY_ADMIN_WRITE_KEY}" }
+  read_keys:
+    - { id: reporting, key: "${GATEWAY_ADMIN_READ_KEY}" }
+  admin_groups: [claude-admins]
+  blocked_message: "利用上限に達しました。情報システム部までご連絡ください。"
+
+# Optional blocks, left commented:
+#
+# admin:        # enables /v1/organizations/spend_limits + per-developer spend caps
+#   write_keys:
+#     - { id: terraform, key: "${GATEWAY_ADMIN_WRITE_KEY}" }
+#   read_keys:
+#     - { id: reporting, key: "${GATEWAY_ADMIN_READ_KEY}" }
+#   # Both optional: admin_groups lets members of an IdP group call the admin API
+#   # with their session bearer token instead of an x-api-key; blocked_message is
+#   # appended to the 429 a capped developer sees. The admin block is validated
+#   # STRICTLY — an unknown key here fails the boot.
+#   admin_groups: [platform-finops]
+#   blocked_message: "Contact platform-team@company.com to request a higher limit."
+#   # NOTE 1: enabling admin makes Postgres hold durable spend + audit + PII. Harden
+#   # RDS (backups, deletion protection, multi-AZ) — see the README "Productionising".
+#   # NOTE 2: uncommenting this is NOT sufficient on its own. The ${...} keys are
+#   # expanded by the gateway at boot from the task definition's env, so the two
+#   # secrets must be minted and injected in the SAME deploy or the container
+#   # crash-loops with "undefined env var in config". Full steps: README §5.
+#
+# Meter at YOUR Bedrock rate instead of USD list price. Requires gateway >= 2.1.227, plus
+# either an admin: block above or a managed: block with at least one policy — those two are
+# its only readers (the spend meter, and the modelPricing pushed to clients since 2.1.268),
+# and `pricing` with neither fails boot naming both. Amounts stay estimates either way: a
+# circuit breaker, not an invoice. Reconcile against Bedrock's own usage reporting.
+#
+# WHEN THIS EXAMPLE NEEDS IT — the meter resolves ONE rate per model from the model id, with
+# no notion of which Bedrock endpoint tier served the request, and its built-in table is
+# Anthropic USD list price. Bedrock prices the two tiers differently:
+#   global.anthropic.*  — list price, NO premium. This is what the models: catalog below uses.
+#   us./eu./au./jp. or a bare in-region model id — a 10% PREMIUM over global, on every rate
+#   (input, output, cache read and cache write alike).
+# Source: Anthropic states it outright ("Regional endpoints carry a 10% pricing premium over
+# global endpoints") at platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock#regions,
+# and aws.amazon.com/bedrock/pricing/ carries two Claude tables, "Global Cross-region
+# Inference" and "Geo and In-region Cross-region Inference", the second exactly 1.1x the first.
+#
+# So ON THE SHIPPED GLOBAL PROFILES THE TIER PREMIUM NEEDS NOTHING HERE. (Separately, gateways
+# before 2.1.286 under-count on any tier: they meter 1-hour cache writes at the 5-minute rate and
+# count only the first model call's input tokens on streamed turns that run a server-side tool.)
+# Swap to geo/in-region profiles for data residency and the meter under-counts real spend by
+# ~9% (a cap then permits ~10% more than configured) — the direction that defeats a cap. On
+# gateway >= 2.1.271 the whole correction is `multiplier: 1.1`. See docs/gotchas.md §22.
+#
+# Uncommenting this block as-is gives exactly that one line. The `overrides` rows further down
+# stay commented: they are an ALTERNATIVE, not an addition (see the note above them).
+#
+# pricing:
+#   # Scales EVERY metered amount, list-priced or overridden, web search included. Range is
+#   # > 0 and <= 10 as of 2.1.271 (it was <= 1 through 2.1.270, discount-only), so ONE line
+#   # covers both directions: 1.1 for the geo tier's premium, 0.85 for a negotiated discount,
+#   # or the product of the two (1.1 * 0.85 = 0.935) when both apply.
+#   # TWO version floors for a value ABOVE 1, and they differ: the GATEWAY needs >= 2.1.271 to
+#   # accept it at all, and a DEVELOPER'S CLI needs >= 2.1.270 to honour it — older clients
+#   # ignore a markup and show /cost at list price, though caps and the gateway's own spend
+#   # records are still correct. The gateway warns about both at boot. A discount (< 1) has no
+#   # client floor. Note a markup also makes developers hit existing caps ~10% sooner.
+#   # It is GLOBAL: one value for the whole gateway, with no per-upstream form (a row-level
+#   # `multiplier`, `pricing.upstreams` and `pricing.multipliers` are all rejected at boot). So
+#   # the failover stacks sketched in upstreams: above — an in-region primary with a global
+#   # fallback, or bedrock plus a first-party upstream on a separate rate card and a separate
+#   # discount — cannot be priced by one multiplier. Use `overrides` rows per upstream instead.
+#   multiplier: 1.1
+#   # ALTERNATIVE — per-model rates, USD per MILLION tokens. Only needed for a genuinely
+#   # per-model contract or to separate two upstreams on different rate cards; a flat tier
+#   # premium or discount is the multiplier above. The rows below are ALREADY the geo-tier
+#   # rate (us-east-1 on 2026-09-15, list x 1.1), and `multiplier` applies ON TOP of a row,
+#   # so if you uncomment them DELETE `multiplier: 1.1` above — keeping both meters 1.21x.
+#   # (A multiplier below 1 alongside them is fine: that is your discount.) Re-check the rates
+#   # per region and per model before trusting them, and note a model you DON'T list silently
+#   # keeps falling back to list price.
+#   # overrides:
+#   #   - { upstream: bedrock, model: us.anthropic.claude-opus-5,   input: 5.50, output: 27.50, cache_read: 0.55, cache_write: 6.875 }
+#   #   - { upstream: bedrock, model: us.anthropic.claude-sonnet-5,  input: 2.20, output: 11.00, cache_read: 0.22, cache_write: 2.75  }
+#   #   - { upstream: bedrock, model: us.anthropic.claude-haiku-4-5-20251001-v1:0, input: 1.10, output: 5.50, cache_read: 0.11, cache_write: 1.375 }
+#   # All four rates are REQUIRED and each must be > 0 — omit one and boot fails with the
+#   # unhelpful "Expected number, received nan", and a zero-rated cache read is rejected.
+#   # There is only ONE cache_write rate, but Bedrock prices 5m and 1h cache writes apart
+#   # (geo-tier Opus 5: 6.875 vs 11.00). The meter applies it to both, so with promptCacheTtl: 1h
+#   # these rows under-count the 1h writes; `multiplier` alone prices them right.
+#   # `upstream` must name an upstreams[] entry; the bedrock entry above sets no explicit
+#   # `name:`, so it is addressable as its provider, `bedrock`. An unknown name fails boot
+#   # with "references unknown upstream '...'".
+#   # `model` matches most-specific-first: the exact string sent upstream, then the exact id
+#   # the client sent, then a built-in model name. A built-in name also covers the model's
+#   # us.-prefixed Bedrock id — the FULL id, date suffix included where the model has one
+#   # (Haiku 4.5's is `us.anthropic.claude-haiku-4-5-20251001-v1:0`; an undated us. Haiku row
+#   # matches nothing). So `claude-opus-5` plus `us.anthropic.claude-opus-5` is a duplicate
+#   # row and fails boot. global./eu./au./jp. ids are NOT folded into the built-in name, so a
+#   # global. row and a us. row coexist on one upstream — write BOTH explicitly if one gateway
+#   # serves both tiers, or the us. row (which occupies the built-in key) also catches global
+#   # traffic. Bare in-region ids fold for some models and not others; boot with the pair to
+#   # check. Verified against the 2.1.274 and 2.1.299 binaries; see docs/gotchas.md §22.
+#   # Still open upstream (https://github.com/anthropics/claude-code/issues/92751): `multiplier`
+#   # being global rather than per-upstream, and the unread `usage.inference_geo` — the only
+#   # route that would fix the first-party anthropic/anthropicAws providers, where the premium
+#   # is per-request and no static rate is right. The `multiplier > 1` ask shipped in 2.1.271.
+#
+# Model catalog. Each id maps to a GLOBAL cross-region inference profile
+# (global.anthropic.*), which resolves from ANY Bedrock region — so this config is
+# region-agnostic. For data residency, swap global. for a geo profile (us./eu./au.,
+# and jp. for some models — geo coverage varies per model) and confirm the
+# exact id per model with `aws bedrock list-inference-profiles`
+# (see the README "Regions & data residency"). Claude Haiku 4.5 has no short alias —
+# it uses the dated profile id. For provisioned throughput, point `bedrock:` at the PT ARN.
+#
+# Claude Fable 5 is opt-in: on Bedrock it requires a non-default data retention mode
+# that isn't enabled in every region, so it 400s ("data retention mode 'default' is
+# not available for this model") where the default three deploy cleanly. To add it,
+# enable the retention prereq for your region, uncomment it in availableModels above,
+# and uncomment the entry below.
+models:
+  - id: claude-opus-5-5
+    label: Claude Opus 5.5
+    upstream_model:
+      bedrock: global.anthropic.claude-opus-5-5
+  - id: claude-sonnet-5-5
+    label: Claude Sonnet 5.5
+    upstream_model:
+      bedrock: global.anthropic.claude-sonnet-5-5
+  - id: claude-haiku-5-5
+    label: Claude Haiku 5.5
+    upstream_model:
+      bedrock: global.anthropic.claude-haiku-5-5
