@@ -192,16 +192,23 @@ test("判定の順番: 行の追加・入力の確かめ・並べ替え・外す
   await added.locator("input.groups").press("Tab");
   await expect(rows.nth(n - 1)).toContainText("Cognito にないグループ: claude-future");
   await expect(page.locator("#savePolicies")).toBeEnabled();
+  // 保存ボタンは判定の順番の表のあとにあり、ここで編集しても見える
+  await page.locator("#addPolicy").scrollIntoViewIfNeeded();
+  await expect(page.locator("#savePolicies")).toBeInViewport();
   // 一番上へ動かす
   for (let i = n - 1; i > 0; i--) await rows.nth(i).getByRole("button", { name: `${i + 1}行目を上へ` }).click();
   await expect(rows.nth(0).locator("input.groups")).toHaveValue("claude-future");
   await expect(rows.nth(0).getByRole("button", { name: "1行目を上へ" })).toBeDisabled();
+  // 動かした行のボタンにフォーカスが付いていき、移動を読み上げで知らせる
+  await expect(rows.nth(0).getByRole("button", { name: "1行目を下へ" })).toBeFocused();
+  await expect(page.locator("#srStatus")).toHaveText("2行目を1行目に移しました");
   await expect(rows.nth(0)).toContainText("追加");
   // 最後の行（既定のモデル）は動かせない
   await expect(rows.nth(n)).toContainText("上のどの行にも当てはまらない人");
   await expect(rows.nth(n).getByRole("button")).toHaveCount(0);
   await rows.nth(0).getByRole("button", { name: "1行目を外す" }).click();
   await expect(rows).toHaveCount(n);
+  await expect(rows.nth(0).getByRole("button", { name: "1行目を外す" })).toBeFocused();
 });
 
 test("編集中にテンプレートがほかで変わったら、保存は失敗する", async ({ page }) => {

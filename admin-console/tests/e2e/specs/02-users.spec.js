@@ -51,10 +51,10 @@ test("並べ替え: 金額の列で多い順にし、もう一度押すと戻す
 test("追加: メールアドレスの形を確かめる", async ({ page }) => {
   await page.getByText("ユーザーを追加").click();
   const form = page.locator("#addUser");
-  await form.locator("input[name=email]").fill("not-an-email");
+  await form.locator("[name=email]").fill("not-an-email");
   await form.getByRole("button", { name: "追加して招待メールを送る" }).click();
   await expect(form.locator(".ferr")).toContainText("メールアドレスの形で入力してください");
-  await expect(form.locator("input[name=email]")).toHaveAttribute("aria-invalid", "true");
+  await expect(form.locator("[name=email]")).toHaveAttribute("aria-invalid", "true");
   expect(mockUser("not-an-email")).toBeUndefined();
 });
 
@@ -62,29 +62,28 @@ test("追加: 既定のグループ（claude-standard）で招待する", async 
   await page.getByText("ユーザーを追加").click();
   const form = page.locator("#addUser");
   await expect(form.locator(".groupChecks input[value=claude-standard]")).toBeChecked();
-  await form.locator("input[name=email]").fill("new1@example.co.jp");
+  await form.locator("[name=email]").fill("new1@example.co.jp");
   await form.getByRole("button", { name: "追加して招待メールを送る" }).click();
   await ui.expectToast(page, "new1@example.co.jp を追加しました");
   const r = userRow(page, "new1@example.co.jp");
   await expect(r).toContainText("招待中");
   await expect(r).toContainText("claude-standard");
-  await expect(form.locator("input[name=email]")).toHaveValue("");
+  await expect(form.locator("[name=email]")).toHaveValue("");
   expect(mockUser("new1@example.co.jp").groups).toEqual(["claude-standard"]);
 });
 
-test("追加: 同じメールアドレスはエラーになる", async ({ page }) => {
+test("追加: 登録済みのメールアドレスは、送る前に止める", async ({ page }) => {
   await page.getByText("ユーザーを追加").click();
-  await page.locator("#addUser input[name=email]").fill("a@example.co.jp");
+  await page.locator("#addUser [name=email]").fill("A@example.co.jp");
   await page.locator("#addUser").getByRole("button", { name: "追加して招待メールを送る" }).click();
-  await expect(page.locator("#alert")).toBeVisible();
-  await page.locator("#alertClose").click();
-  await expect(page.locator("#alert")).toBeHidden();
+  await expect(page.locator("#addUser .ferr")).toContainText("すでに登録されています: a@example.co.jp");
+  await ui.expectNoError(page);
 });
 
 test("追加: 管理者グループに入れるときは確かめ、やめれば追加しない", async ({ page }) => {
   await page.getByText("ユーザーを追加").click();
   const form = page.locator("#addUser");
-  await form.locator("input[name=email]").fill("boss@example.co.jp");
+  await form.locator("[name=email]").fill("boss@example.co.jp");
   await form.locator(".groupChecks input[value=claude-admins]").check();
   await form.getByRole("button", { name: "追加して招待メールを送る" }).click();
   await expect(page.locator("#dlgTitle")).toHaveText("管理者権限を付けます");
@@ -94,6 +93,8 @@ test("追加: 管理者グループに入れるときは確かめ、やめれば
   await ui.confirm(page, { title: "管理者権限を付けます", contains: "claude-admins", ok: "管理者権限を付ける" });
   await ui.expectToast(page, "boss@example.co.jp を追加しました");
   await expect(userRow(page, "boss@example.co.jp")).toContainText("管理者権限");
+  // 続けて追加できるよう、グループの選択は残す
+  await expect(form.locator(".groupChecks input[value=claude-admins]")).toBeChecked();
 });
 
 test("グループの変更: 新しいグループに入れて、古いグループから外す", async ({ page }) => {
@@ -136,6 +137,8 @@ test("無効化と有効化", async ({ page }) => {
   await expect(r).toContainText("無効");
   await expect(r).toHaveClass(/off/);
   expect(mockUser("c@example.co.jp").Enabled).toBe(false);
+  // 描き直したあとも、その人の行の操作にフォーカスを戻す
+  await expect(page.getByRole("button", { name: "c@example.co.jp を有効化" })).toBeFocused();
   await page.getByRole("button", { name: "c@example.co.jp を有効化" }).click();
   await ui.expectToast(page, "c@example.co.jp を有効化しました");
   await expect(userRow(page, "c@example.co.jp")).not.toHaveClass(/off/);
@@ -153,6 +156,7 @@ test("削除: メールアドレスを入力するまで削除できない", asy
   await page.locator("#dlgOk").click();
   await ui.expectToast(page, "new1@example.co.jp を削除しました");
   await expect(userRow(page, "new1@example.co.jp")).toHaveCount(0);
+  await expect(page.locator("#userRows button:focus")).toHaveCount(1);
   expect(mockUser("new1@example.co.jp")).toBeUndefined();
 });
 
@@ -162,7 +166,86 @@ test("上限ボタン: 利用上限の画面で、その人を選んだ状態に
   const f = page.locator("#limitForm");
   await expect(f.locator("select[name=type]")).toHaveValue("user");
   await expect(f.locator("select[name=target] option:checked")).toHaveText("b@example.co.jp");
-  await expect(f.locator("input[name=dollars]")).toBeFocused();
+  await expect(f.locator("input[name=dollars_daily]")).toBeFocused();
+});
+
+test("まとめて追加: 何人も貼り付け、形の誤りと登録済みは送る前に止める", async ({ page }) => {
+  await page.getByText("ユーザーを追加").click();
+  const form = page.locator("#addUser");
+  const email = form.locator("[name=email]");
+  const send = form.getByRole("button", { name: "追加して招待メールを送る" });
+  await email.fill("bulk1@example.co.jp\nnot-an-email");
+  await send.click();
+  await expect(form.locator(".ferr")).toContainText("メールアドレスの形で入力してください（例: yamada@example.co.jp）: not-an-email");
+  await email.fill("bulk1@example.co.jp, a@example.co.jp");
+  await send.click();
+  await expect(form.locator(".ferr")).toContainText("すでに登録されています: a@example.co.jp");
+  expect(mockUser("bulk1@example.co.jp")).toBeUndefined();
+  await form.locator(".groupChecks input[value=claude-standard]").uncheck();
+  await form.locator(".groupChecks input[value=claude-power]").check();
+  await email.fill("bulk1@example.co.jp\nbulk2@example.co.jp\nBULK2@example.co.jp");  // 重なりは1人にまとめる
+  await send.click();
+  await ui.confirm(page, { title: "ユーザーをまとめて追加", contains: ["次の 2 人を追加", "bulk1@example.co.jp", "bulk2@example.co.jp", "グループ: claude-power"], ok: "2 人を追加して招待メールを送る" });
+  await ui.expectToast(page, "2 人を追加しました。招待メールが届きます");
+  await expect(email).toHaveValue("");
+  await expect(userRow(page, "bulk2@example.co.jp")).toContainText("claude-power");
+  expect(mockUser("bulk1@example.co.jp").groups).toEqual(["claude-power"]);
+  expect(mockUser("bulk2@example.co.jp").groups).toEqual(["claude-power"]);
+});
+
+test("まとめて追加: 追加できなかった人は入力欄に残す", async ({ page }) => {
+  env.setMockFail("admin-create-user");
+  await page.getByText("ユーザーを追加").click();
+  const email = page.locator("#addUser [name=email]");
+  await email.fill("ng1@example.co.jp\nng2@example.co.jp");
+  await page.locator("#addUser").getByRole("button", { name: "追加して招待メールを送る" }).click();
+  await ui.confirm(page, { title: "ユーザーをまとめて追加", ok: "2 人を追加して招待メールを送る" });
+  await ui.expectError(page, "2 人は追加できませんでした（入力欄に残しています）");
+  await expect(email).toHaveValue("ng1@example.co.jp\nng2@example.co.jp");
+  await expect(page.locator("#addUser button[type=submit]")).toHaveText("追加して招待メールを送る");
+});
+
+test("選んでまとめて: グループと所属の変更・無効化・有効化", async ({ page }) => {
+  const pick = (email) => userRow(page, email).getByRole("checkbox", { name: `${email} を選ぶ` });
+  await expect(page.locator("#bulkBar")).toBeHidden();
+  // 絞り込んだ行だけを、すべて選ぶ
+  await page.locator("#userFilter").fill("bulk");
+  await page.locator("#selAll").check();
+  await expect(page.locator("#bulkCount")).toHaveText("2 人を選んでいます");
+  await expect(page.locator("#bulkEnable")).toBeDisabled();
+  await page.locator("#userFilter").fill("");
+  await expect(pick("bulk1@example.co.jp")).toBeChecked();
+  await expect(pick("a@example.co.jp")).not.toBeChecked();
+  await expect(page.locator("#selAll")).not.toBeChecked();
+  // 全員が入っているグループには、最初からチェックが付いている
+  await page.locator("#bulkGroups").click();
+  await expect(page.locator("#dlgBody input[value=claude-power]")).toBeChecked();
+  await page.locator("#dlgBody input[value=claude-power]").uncheck();
+  await page.locator("#dlgBody input[value=claude-standard]").check();
+  await expect(page.locator("#dlgBody select[name=tag]")).toHaveValue("__keep");
+  await ui.confirm(page, { title: "選んだ人のグループと所属を変更", contains: ["2 人:", "bulk1@example.co.jp", "bulk2@example.co.jp"], ok: "2 人を変更" });
+  await ui.expectToast(page, "2 人を変更しました");
+  expect(mockUser("bulk1@example.co.jp").groups).toEqual(["claude-standard"]);
+  expect(mockUser("bulk2@example.co.jp").groups).toEqual(["claude-standard"]);
+  await expect(page.locator("#bulkBar")).toBeHidden();
+  // 無効化と有効化
+  await pick("bulk1@example.co.jp").check();
+  await pick("bulk2@example.co.jp").check();
+  await page.locator("#bulkDisable").click();
+  await ui.confirm(page, { title: "選んだ人を無効化", contains: "セッションも取り消します", ok: "2 人を無効化" });
+  await ui.expectToast(page, "2 人を無効化しました");
+  await expect(userRow(page, "bulk1@example.co.jp")).toHaveClass(/off/);
+  expect(mockUser("bulk2@example.co.jp").Enabled).toBe(false);
+  await pick("bulk1@example.co.jp").check();
+  await pick("bulk2@example.co.jp").check();
+  await expect(page.locator("#bulkDisable")).toBeDisabled();
+  await page.locator("#bulkEnable").click();
+  await ui.expectToast(page, "2 人を有効化しました");
+  expect(mockUser("bulk1@example.co.jp").Enabled).toBe(true);
+  await pick("a@example.co.jp").check();
+  await page.locator("#bulkClear").click();
+  await expect(page.locator("#bulkBar")).toBeHidden();
+  await expect(pick("a@example.co.jp")).not.toBeChecked();
 });
 
 test("操作は監査ログに残り、キーは書かれない", async () => {

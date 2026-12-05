@@ -61,14 +61,30 @@ function fieldError(input, msg) {
   input.focus();
 }
 
+// 画面の変化を読み上げで知らせる（見た目には出さない）
+function say(msg) { const el = $("#srStatus"); el.textContent = ""; setTimeout(() => { el.textContent = msg; }, 50); }
+// 描き直すと押したボタンが消えるので、id か aria-label が同じ要素にフォーカスを戻す
+function focusKey(el) {
+  if (!el || el === document.body) return null;
+  if (el.id) return `#${CSS.escape(el.id)}`;
+  const l = el.getAttribute("aria-label");
+  return l ? `[aria-label="${CSS.escape(l)}"]` : null;
+}
+function refocus(container, key, fallback = null) {
+  const el = key ? $(key, container) : null;
+  if (el && !el.disabled) el.focus(); else if (fallback) fallback.focus();
+}
+
 // 確認ダイアログ。requireText を渡すと、その文字列を入力するまで OK を押せない。notice は知らせるだけ（やめるを出さない）
-function confirmDlg(title, body, okLabel = "OK", { danger = false, requireText = null, notice = false } = {}) {
+// validate を渡すと、OK を押したときに呼び、false なら閉じない（入力欄の下にエラーを出す）
+function confirmDlg(title, body, okLabel = "OK", { danger = false, requireText = null, notice = false, validate = null } = {}) {
   const d = $("#dlg");
   $("#dlgTitle").textContent = title;
   const b = $("#dlgBody");
   b.replaceChildren(typeof body === "string" ? h("p", {}, body) : body);
   const ok = $("#dlgOk");
   ok.textContent = okLabel; ok.className = danger ? "danger" : ""; ok.disabled = false;
+  ok.onclick = validate ? (e) => { if (!validate()) e.preventDefault(); } : null;
   $("#dlgCancel").hidden = notice;
   if (requireText) {
     const inp = h("input", { autocomplete: "off", "aria-describedby": "dlgReqHint", spellcheck: "false" });
@@ -103,6 +119,7 @@ const fmtTime = (s) => s ? new Date(s).toLocaleString("ja-JP") : "";
 const S = {
   tab: null, status: null, users: null, groups: null, policies: null, limits: null,
   draft: null, draftBase: null, draftEtag: null, apply: { state: "idle" }, userSort: null, reportDone: false,
+  sel: new Set(), userVisible: [],
 };
 const adminGroups = () => new Set((S.policies && S.policies.adminGroups) || []);
 
@@ -377,12 +394,17 @@ function groupChecks(container, groups, checked = []) {
 function loadingRow(tbody, cols) { tbody.replaceChildren(h("tr", {}, h("td", { colspan: cols, class: "muted" }, "読み込み中…"))); }
 
 async function renderUsers() {
-  loadingRow($("#userRows"), 9);
+  loadingRow($("#userRows"), 10);
   const [data] = await Promise.all([api("GET", "users"), S.policies ? null : loadPolicies()]);
   S.users = data;
   setTags(data.tags);
-  groupChecks($("#addUser .groupChecks"), data.groups, data.groups.some((g) => g.name === "claude-standard") ? ["claude-standard"] : []);
+  const gc = $("#addUser .groupChecks");
+  const picked = gc.children.length ? $$("input:checked", gc).map((i) => i.value)
+    : data.groups.some((g) => g.name === "claude-standard") ? ["claude-standard"] : [];
+  groupChecks(gc, data.groups, picked.filter((n) => data.groups.some((g) => g.name === n)));
   const ts = $("#addUser .tagSelect"); fillTagSelect(ts, ts.value);
+  const names = new Set(data.users.map((u) => u.username));
+  S.sel = new Set([...S.sel].filter((n) => names.has(n)));
   drawUsers();
 }
 
@@ -402,15 +424,23 @@ function drawUsers() {
     rows = [...rows].sort((a, b) => sp(b) - sp(a));
   }
   for (const th of $$("#userTable th[aria-sort]")) th.setAttribute("aria-sort", $("button", th).dataset.sort === S.userSort ? "descending" : "none");
+  S.userVisible = rows.map((u) => u.username);
+  updateBulk();
   if (!rows.length) {
-    $("#userRows").replaceChildren(h("tr", {}, h("td", { colspan: 9, class: "empty" },
+    $("#userRows").replaceChildren(h("tr", {}, h("td", { colspan: 10, class: "empty" },
       f ? "条件に合うユーザーはいません。絞り込みを変えてください。" : "ユーザーがいません。「ユーザーを追加」から登録してください。")));
     return;
   }
   $("#userRows").replaceChildren(...rows.map((u) => {
     const who = u.email || u.username;
     const status = u.enabled ? (u.status === "FORCE_CHANGE_PASSWORD" ? "招待中" : "有効") : "無効";
-    return h("tr", { class: u.enabled ? "" : "off" },
+    const picked = S.sel.has(u.username);
+    return h("tr", { class: [u.enabled ? "" : "off", picked ? "picked" : ""].join(" ").trim() },
+      h("td", { class: "sel" }, h("input", { type: "checkbox", checked: picked, "aria-label": `${who} を選ぶ`, onchange: (e) => {
+        if (e.target.checked) S.sel.add(u.username); else S.sel.delete(u.username);
+        e.target.closest("tr").classList.toggle("picked", e.target.checked);
+        updateBulk();
+      } })),
       h("td", { class: "strong" }, who),
       h("td", {}, h("span", { class: "tag " + (u.enabled ? (status === "招待中" ? "wait" : "on") : "offtag") }, status)),
       h("td", {}, u.groups.length ? u.groups.flatMap((g, i) => [i ? ", " : "", ...groupLabel(g)]) : h("span", { class: "muted" }, "なし（既定のモデル）")),
@@ -429,6 +459,93 @@ function drawUsers() {
 }
 
 for (const b of $$("#userTable .sort")) b.addEventListener("click", () => { S.userSort = S.userSort === b.dataset.sort ? null : b.dataset.sort; drawUsers(); });
+
+// ---- 選んだ人をまとめて操作する
+const selectedUsers = () => (S.users ? S.users.users.filter((u) => S.sel.has(u.username)) : []);
+// 確認画面に出す名前（多いときは先頭の数人とほかの人数）
+function someNames(list, n = 5) {
+  const xs = list.map((u) => (typeof u === "string" ? u : u.email || u.username));
+  return xs.length > n ? `${xs.slice(0, n).join(", ")} ほか ${xs.length - n} 人` : xs.join(", ");
+}
+function updateBulk() {
+  const us = selectedUsers();
+  $("#bulkBar").hidden = !us.length;
+  $("#bulkCount").textContent = `${us.length} 人を選んでいます`;
+  $("#bulkDisable").disabled = !us.some((u) => u.enabled);
+  $("#bulkEnable").disabled = !us.some((u) => !u.enabled);
+  $("#bulkGroups").disabled = !us.length;
+  const vis = S.userVisible || [];
+  const n = vis.filter((x) => S.sel.has(x)).length;
+  const all = $("#selAll");
+  all.checked = vis.length > 0 && n === vis.length;
+  all.indeterminate = n > 0 && n < vis.length;
+}
+$("#selAll").addEventListener("change", (e) => {
+  for (const n of S.userVisible || []) { if (e.target.checked) S.sel.add(n); else S.sel.delete(n); }
+  drawUsers();
+});
+$("#bulkClear").addEventListener("click", () => { S.sel.clear(); drawUsers(); $("#userFilter").focus(); });
+
+// 1人ずつ順に実行し、できた人とできなかった人を分ける
+async function runBulk(users, label, fn) {
+  const btns = $$("#bulkBar button");
+  for (const b of btns) b.disabled = true;
+  clearError();
+  const ok = [], ng = [], warns = [];
+  for (const [i, u] of users.entries()) {
+    $("#bulkCount").textContent = `${label}しています… ${i + 1} / ${users.length}`;
+    try { const r = await fn(u); ok.push(u); if (r && r.warn) warns.push(...r.warn); } catch (e) { ng.push({ u, msg: e.message }); }
+  }
+  for (const b of btns) b.disabled = false;
+  if (ok.length) toast(`${ok.length} 人を${label}しました`);
+  if (warns.length) toast([...new Set(warns)].join(" / "), "warn");
+  if (ng.length) showError(`${ng.length} 人は${label}できませんでした（選んだままにしています）: ${ng.map((x) => `${x.u.email}（${x.msg}）`).join(" / ")}`);
+  S.sel = new Set(ng.map((x) => x.u.username));
+  try { await renderUsers(); } catch (e) { showError(e.message); }
+  say(`${ok.length} 人を${label}しました${ng.length ? `。${ng.length} 人はできませんでした` : ""}`);
+}
+
+$("#bulkGroups").addEventListener("click", async () => {
+  const us = selectedUsers();
+  if (!us.length) return;
+  // 全員が入っているグループに、最初からチェックを付けておく
+  const common = S.users.groups.map((g) => g.name).filter((g) => us.every((u) => u.groups.includes(g)));
+  const box = h("div", { class: "checks" });
+  groupChecks(box, S.users.groups, common);
+  const sel = h("select", { name: "tag" });
+  fillTagSelect(sel, "");
+  sel.prepend(h("option", { value: "__keep" }, "変えない"));
+  sel.value = "__keep";
+  const body = h("div", {}, h("p", { class: "strong" }, `${us.length} 人: ${someNames(us)}`),
+    h("fieldset", {}, h("legend", {}, "グループ（使えるモデル）"), box),
+    h("p", { class: "muted small" }, "選んだ人全員を、チェックしたグループの組み合わせにそろえます。チェックを外したグループからは外れます。どれにも入れないと、既定のモデルと全社の上限になります。"),
+    h("label", { class: "confirm" }, "所属（部署）", sel),
+    h("p", { class: "muted small" }, "選んだ部署の上にある部署すべてにも入ります。本人の次のトークン更新（最大1時間）で効きます。"));
+  if (!(await confirmDlg("選んだ人のグループと所属を変更", body, `${us.length} 人を変更`))) return;
+  const groups = $$("input:checked", box).map((i) => i.value);
+  const admins = groups.filter((g) => adminGroups().has(g));
+  const newAdmins = us.filter((u) => admins.some((g) => !u.groups.includes(g)));
+  if (newAdmins.length && !(await confirmDlg("管理者権限を付けます", `${someNames(newAdmins)} を ${admins.join(", ")} に入れます。このグループの人は管理 API で利用上限を変更できます。よろしいですか。`, "管理者権限を付ける", { danger: true }))) return;
+  const tag = sel.value;
+  await runBulk(us, "変更", (u) => api("POST", `users/${encodeURIComponent(u.username)}/groups`, tag === "__keep" ? { groups } : { groups, tag: tag || null }));
+});
+$("#bulkDisable").addEventListener("click", async () => {
+  const us = selectedUsers().filter((u) => u.enabled);
+  if (!us.length) return;
+  if (!(await confirmDlg("選んだ人を無効化", `${someNames(us)} を無効化し、サインイン中のセッションも取り消します。最大1時間で使えなくなります。「有効化」で元に戻せます。`, `${us.length} 人を無効化`, { danger: true }))) return;
+  await runBulk(us, "無効化", (u) => api("POST", `users/${encodeURIComponent(u.username)}/disable`));
+});
+$("#bulkEnable").addEventListener("click", async () => {
+  const us = selectedUsers().filter((u) => !u.enabled);
+  if (us.length) await runBulk(us, "有効化", (u) => api("POST", `users/${encodeURIComponent(u.username)}/enable`));
+});
+
+// 行を消したあと、同じ位置（なければ最後）の行の最初のボタンにフォーカスを置く
+function focusRowAt(tbody, idx, fallback) {
+  const rows = $$(`${tbody} tr`).filter((r) => $("button", r));
+  const r = rows[Math.min(idx, rows.length - 1)];
+  (r ? $("button", r) : fallback).focus();
+}
 
 // 管理者グループに新しく入れるときは、はっきり確認する
 async function confirmAdminGrant(email, before, after) {
@@ -463,6 +580,7 @@ async function toggleUser(btn, u, enable) {
     const r = await api("POST", `users/${encodeURIComponent(u.username)}/${enable ? "enable" : "disable"}`);
     toast(`${u.email} を${enable ? "有効化" : "無効化"}しました`); showWarn(r);
     await renderUsers();
+    refocus($("#userRows"), `[aria-label="${CSS.escape(`${u.email || u.username} を${enable ? "無効化" : "有効化"}`)}"]`, $("#userFilter"));
   });
 }
 
@@ -471,27 +589,62 @@ async function deleteUser(btn, u) {
     h("p", {}, `${u.email} を Cognito から削除します。元に戻せません。この人の個人の上限も削除します。`),
     h("p", { class: "muted small" }, "一時的に止めたいだけなら「無効化」を使ってください。これまでの利用額の記録はゲートウェイに残ります。"));
   if (!(await confirmDlg("ユーザーを削除", body, "削除する", { danger: true, requireText: u.email }))) return;
+  const idx = $$("#userRows tr").indexOf(btn.closest("tr"));
   await guard(btn, async () => {
     const r = await api("DELETE", `users/${encodeURIComponent(u.username)}`);
     toast(`${u.email} を削除しました`); showWarn(r);
     await renderUsers();
+    focusRowAt("#userRows", idx, $("#userFilter"));
   });
 }
 
 $("#addUser").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
-  const email = f.email.value.trim();
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { fieldError(f.email, "メールアドレスの形で入力してください（例: yamada@example.co.jp）"); return; }
+  // 改行・カンマ・空白で区切って何人でも受け付ける（Excel の列の貼り付けも）
+  const list = [...new Set(f.email.value.split(/[\s,;、，；]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
+  const bad = list.filter((x) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+  if (!list.length || bad.length) {
+    fieldError(f.email, `メールアドレスの形で入力してください（例: yamada@example.co.jp）${bad.length ? `: ${someNames(bad, 3)}` : ""}`);
+    return;
+  }
+  const have = new Set(S.users.users.map((u) => (u.email || "").toLowerCase()));
+  const dup = list.filter((x) => have.has(x));
+  if (dup.length) { fieldError(f.email, `すでに登録されています: ${someNames(dup, 3)}。外してから、もう一度押してください`); return; }
   fieldError(f.email, null);
   const groups = $$(".groupChecks input:checked", f).map((i) => i.value);
-  if (!(await confirmAdminGrant(email, [], groups))) return;
-  await guard($("button[type=submit]", f), async () => {
-    const r = await api("POST", "users", { email, groups, tag: f.tag.value || null });
-    toast(`${email} を追加しました。招待メールが届きます`); showWarn(r);
-    f.email.value = "";
-    await renderUsers();
-  });
+  const tag = f.tag.value || null;
+  if (list.length > 1) {
+    const body = h("div", {}, h("p", {}, `次の ${list.length} 人を追加し、招待メールを送ります。`),
+      h("ul", { class: "emails" }, ...list.map((x) => h("li", {}, x))),
+      h("p", { class: "muted small" }, `グループ: ${groups.join(", ") || "なし（既定のモデル）"} ／ 所属: ${tag ? tagLabel(tag) : "なし"}`),
+      list.length > 50 ? h("p", { class: "warnText" }, "Cognito の既定のメール送信は1日50通までです。51人目からの招待メールは届かないおそれがあります。") : "");
+    if (!(await confirmDlg("ユーザーをまとめて追加", body, `${list.length} 人を追加して招待メールを送る`))) return;
+  }
+  if (!(await confirmAdminGrant(someNames(list, 3), [], groups))) return;
+  if (list.length === 1) {
+    const email = list[0];
+    await guard($("button[type=submit]", f), async () => {
+      const r = await api("POST", "users", { email, groups, tag });
+      toast(`${email} を追加しました。招待メールが届きます`); showWarn(r);
+      f.email.value = "";
+      await renderUsers();
+    });
+    return;
+  }
+  const btn = $("button[type=submit]", f), label = btn.textContent;
+  btn.disabled = true; clearError();
+  const ok = [], ng = [], warns = [];
+  for (const [i, email] of list.entries()) {
+    btn.textContent = `追加しています… ${i + 1} / ${list.length}`;
+    try { const r = await api("POST", "users", { email, groups, tag }); ok.push(email); if (r && r.warn) warns.push(...r.warn); } catch (err) { ng.push({ email, msg: err.message }); }
+  }
+  btn.disabled = false; btn.textContent = label;
+  f.email.value = ng.map((x) => x.email).join("\n");  // できなかった人だけ残す
+  if (ok.length) toast(`${ok.length} 人を追加しました。招待メールが届きます`);
+  if (warns.length) toast([...new Set(warns)].join(" / "), "warn");
+  if (ng.length) showError(`${ng.length} 人は追加できませんでした（入力欄に残しています）: ${ng.map((x) => `${x.email}（${x.msg}）`).join(" / ")}`);
+  try { await renderUsers(); } catch (err) { showError(err.message); }
 });
 $("#userFilter").addEventListener("input", () => S.users && drawUsers());
 
@@ -556,7 +709,7 @@ function drawGroups() {
   const focused = document.activeElement && document.activeElement.id;
   const stateTags = (now, saved, live) => [
     !sameModels(now, saved) ? h("span", { class: "tag chg" }, "未保存") : "",
-    dep && sameModels(now, saved) && !sameModels(saved, live) ? h("span", { class: "tag pend", title: "保存済みですが、まだ利用者に届いていません。「反映（デプロイ）」で届けてください" }, "反映待ち") : "",
+    dep && sameModels(now, saved) && !sameModels(saved, live) ? h("span", { class: "tag pend", title: "保存済みですが、まだ利用者に届いていません。「反映（デプロイ）」で届けてください" }, "反映待ち", h("span", { class: "sr" }, "（保存済みで、まだ利用者に届いていません）")) : "",
   ];
   const redraw = () => drawPolicies();
   const rows = g.groups.map((gr) => {
@@ -698,19 +851,20 @@ function drawTags() {
 }
 
 async function editTag(t) {
-  const label = h("input", { value: t.label, autocomplete: "off" });
-  const budget = h("input", { value: t.budget ? (Number(t.budget) / 100).toFixed(2) : "", inputmode: "decimal", placeholder: "なしなら空欄", autocomplete: "off" });
+  const label = h("input", { name: "editLabel", value: t.label, autocomplete: "off" });
+  const budget = h("input", { name: "editBudget", value: t.budget ? (Number(t.budget) / 100).toFixed(2) : "", inputmode: "decimal", placeholder: "なしなら空欄", autocomplete: "off" });
   const body = h("div", {},
     h("label", { class: "confirm" }, "表示名", label),
     h("label", { class: "confirm" }, "今月の目安（ドル）", budget),
     h("p", { class: "muted small" }, "目安は部署の合計の目安です。超えても利用は止まりません。止めたいときは「上限」で1人あたりの上限を設定してください。"));
-  if (!(await confirmDlg(`${tagLabel(t.name)} を編集`, body, "保存"))) return;
-  let cents = null;
-  if (budget.value.trim()) {
-    cents = dollarsToCents(budget.value);
-    if (cents === null) { showError("目安はドルの金額で、小数2桁まで入れてください（例: 500 や 120.50）"); return; }
-  }
-  if (!label.value.trim()) { showError("表示名を入れてください"); return; }
+  const validate = () => {
+    fieldError(label, null); fieldError(budget, null);
+    if (!label.value.trim()) { fieldError(label, "表示名を入れてください（例: 営業部）"); return false; }
+    if (budget.value.trim() && dollarsToCents(budget.value) === null) { fieldError(budget, "目安はドルの金額で、小数2桁まで入れてください（例: 500 や 120.50）"); return false; }
+    return true;
+  };
+  if (!(await confirmDlg(`${tagLabel(t.name)} を編集`, body, "保存", { validate }))) return;
+  const cents = budget.value.trim() ? dollarsToCents(budget.value) : null;
   await guard(null, async () => {
     await api("POST", `tags/${encodeURIComponent(t.name)}`, { label: label.value.trim(), budget: cents });
     toast(`${label.value.trim()} を保存しました`);
@@ -796,6 +950,8 @@ function draftProblems() {
 
 function drawPolicies() {
   const pol = S.policies;
+  const rowsEl = $("#policyRows");
+  const keep = rowsEl.contains(document.activeElement) ? focusKey(document.activeElement) : null;
   const msgs = [];
   if (pol.ng.length) msgs.push(h("div", { class: "msg err" }, "設定ファイルに問題があります: ", pol.ng.join(" / ")));
   if (pol.warn.length) msgs.push(h("div", { class: "msg warn" }, pol.warn.join(" / ")));
@@ -822,9 +978,13 @@ function drawPolicies() {
     const modelCell = h("td", {}, modelBoxes(`pm-${i}`, `${i + 1}行目のモデル`, p.models, (ms) => { p.models = ms; drawPolicies(); }),
       ...pr.errs.map((x) => h("div", { class: "ferr" }, x)), ...pr.warns.map((x) => h("div", { class: "fwarn" }, x)));
     const ctl = p.all ? h("td", {}) : h("td", { class: "actions" },
-      h("button", { class: "ghost", type: "button", disabled: i === 0, "aria-label": `${i + 1}行目を上へ`, onclick: () => { [S.draft[i - 1], S.draft[i]] = [S.draft[i], S.draft[i - 1]]; drawPolicies(); } }, "上へ"),
-      h("button", { class: "ghost", type: "button", disabled: i >= n - 2, "aria-label": `${i + 1}行目を下へ`, onclick: () => { [S.draft[i + 1], S.draft[i]] = [S.draft[i], S.draft[i + 1]]; drawPolicies(); } }, "下へ"),
-      h("button", { class: "ghost", type: "button", "aria-label": `${i + 1}行目を外す`, onclick: () => { S.draft.splice(i, 1); drawPolicies(); } }, "外す"));
+      h("button", { class: "ghost", type: "button", disabled: i === 0, "aria-label": `${i + 1}行目を上へ`, onclick: () => movePolicy(i, i - 1) }, "上へ"),
+      h("button", { class: "ghost", type: "button", disabled: i >= n - 2, "aria-label": `${i + 1}行目を下へ`, onclick: () => movePolicy(i, i + 1) }, "下へ"),
+      h("button", { class: "ghost", type: "button", "aria-label": `${i + 1}行目を外す`, onclick: () => {
+        S.draft.splice(i, 1); drawPolicies();
+        refocus(rowsEl, `[aria-label="${i + 1}行目を外す"]`, $("#addPolicy"));
+        say(`${i + 1}行目を外しました`);
+      } }, "外す"));
     const kind = changedRows.get(i);
     return h("tr", { class: kind ? "changed" : "" },
       h("td", { class: "num" }, i + 1, kind ? h("span", { class: "tag chg" }, kind) : ""), groupCell, modelCell, ctl);
@@ -847,7 +1007,18 @@ function drawPolicies() {
   $("#saveBar").classList.toggle("dirty", dirty);
   $("#savePolicies").disabled = !dirty || invalid;
   $("#resetPolicies").disabled = !dirty;
+  if (keep) refocus(rowsEl, keep);
   updateChrome();
+}
+
+// 行を動かし、動かした先の行の同じボタン（端なら反対向きのボタン）にフォーカスを移す
+function movePolicy(from, to) {
+  [S.draft[to], S.draft[from]] = [S.draft[from], S.draft[to]];
+  drawPolicies();
+  const rowsEl = $("#policyRows");
+  const dir = to < from ? "上へ" : "下へ", back = to < from ? "下へ" : "上へ";
+  refocus(rowsEl, `[aria-label="${to + 1}行目を${dir}"]`, $(`[aria-label="${to + 1}行目を${back}"]`, rowsEl));
+  say(`${from + 1}行目を${to + 1}行目に移しました`);
 }
 
 $("#addPolicy").addEventListener("click", () => {
@@ -1003,7 +1174,7 @@ $("#csv").addEventListener("click", () => {
 });
 
 // ---------------------------------------------------------------- 利用上限
-let pendingLimitTarget = null;
+let pendingLimitTarget = null, limitFormInit = false;
 function gotoLimit(type, target) { pendingLimitTarget = { type, target }; showTab("limits"); }
 
 async function renderLimits() {
@@ -1011,9 +1182,12 @@ async function renderLimits() {
   S.limits = await api("GET", "limits");
   setTags(S.limits.tags);
   const f = $("#limitForm");
+  // 上限が1件もないうちは、まず全社の既定値を決めるよう、対象を「全社の既定値」にしておく
+  if (!limitFormInit && !pendingLimitTarget && !S.limits.limits.length) f.type.value = "organization";
+  limitFormInit = true;
   if (pendingLimitTarget) f.type.value = pendingLimitTarget.type;
   fillLimitTargets();
-  if (pendingLimitTarget) { f.target.value = pendingLimitTarget.target; pendingLimitTarget = null; f.dollars.focus(); }
+  if (pendingLimitTarget) { f.target.value = pendingLimitTarget.target; pendingLimitTarget = null; showLimitNow(); f.dollars_daily.focus(); }
   drawLimits();
 }
 
@@ -1025,8 +1199,29 @@ function fillLimitTargets() {
   const opts = t === "user" ? S.limits.users.map((u) => h("option", { value: u.sub }, u.email || u.sub))
     : t === "tag" ? tagTree().map((x) => h("option", { value: x.name }, tagLabel(x.name)))
       : S.limits.groups.map((g) => h("option", { value: g }, g));
+  const prev = f.target.value;
   f.target.replaceChildren(...opts);
+  if (opts.some((o) => o.value === prev)) f.target.value = prev;  // 設定し直したあとも、同じ対象を選んだままにする
+  showLimitNow();
 }
+
+// フォームで選んでいる対象
+function limitScope(f) {
+  const type = f.type.value;
+  return type === "organization" ? { type } : type === "user" ? { type, user_id: f.target.value } : { type: "rbac_group", rbac_group_id: f.target.value };
+}
+const sameScope = (a, b) => a.type === b.type && (a.user_id || null) === (b.user_id || null) && (a.rbac_group_id || null) === (b.rbac_group_id || null);
+// 選んでいる対象に、いま設定してある値を期間ごとに出す
+function showLimitNow() {
+  const f = $("#limitForm");
+  const sc = limitScope(f);
+  const picked = S.limits && (sc.type === "organization" || f.target.value);
+  for (const p of PERIODS) {
+    const l = picked && S.limits.limits.find((x) => x.period === p && sameScope(x.scope, sc));
+    $(`#now-${p}`).textContent = !picked ? "" : l ? `設定済み: ${limitText(l.amount)}` : "未設定";
+  }
+}
+const limitPhrase = (sets) => sets.map((x) => `${PERIOD_JA[x.period]}の上限を ${limitText(x.amount)}`).join("、");
 
 const scopeName = (l) => l.scope.type === "organization" ? "全社の既定値" : l.scope.type === "rbac_group" ? tagLabel(l.scope.rbac_group_id) : (l.email || `Cognito にいない人（${l.scope.user_id}）`);
 const scopeKind = (l) => l.scope.type === "rbac_group" && isTag(l.scope.rbac_group_id) ? "tag" : l.scope.type;
@@ -1049,36 +1244,60 @@ function drawLimits() {
 
 async function deleteLimit(btn, l) {
   if (!(await confirmDlg("上限を削除", `${scopeType(l)} ${scopeName(l)} の${PERIOD_JA[l.period]}の上限（${limitText(l.amount)}）を削除します。次の順位の上限がすぐに効きます。`, "削除する", { danger: true }))) return;
+  const idx = $$("#limitRows tr").indexOf(btn.closest("tr"));
   await guard(btn, async () => {
     await api("DELETE", `limits/${encodeURIComponent(l.id)}`);
     toast("上限を削除しました");
     await renderLimits();
+    focusRowAt("#limitRows", idx, $("#limitFilter"));
   });
 }
 
 $("#limitForm").type.addEventListener("change", fillLimitTargets);
-$("#limitForm").unlimited.addEventListener("change", (e) => { $("#limitForm").dollars.disabled = e.target.checked; fieldError($("#limitForm").dollars, null); });
+$("#limitForm").target.addEventListener("change", showLimitNow);
+for (const p of PERIODS) {
+  $("#limitForm")[`unlimited_${p}`].addEventListener("change", (e) => {
+    const inp = $("#limitForm")[`dollars_${p}`];
+    inp.disabled = e.target.checked; fieldError(inp, null);
+  });
+}
 $("#limitFilter").addEventListener("input", () => S.limits && drawLimits());
 $("#limitForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const type = f.type.value;
+  for (const p of PERIODS) fieldError(f[`dollars_${p}`], null);
   if (type !== "organization" && !f.target.value) { fieldError(f.target, "対象を選んでください"); return; }
-  let amount = null;
-  if (!f.unlimited.checked) {
-    amount = dollarsToCents(f.dollars.value);
-    if (amount === null) { fieldError(f.dollars, "ドルの金額で、小数2桁まで入れてください（例: 100 や 12.50）。無制限にするなら「上限なしにする」を選んでください"); return; }
+  fieldError(f.target, null);
+  // 入れた期間だけを設定する（空欄の期間は変えない）
+  const sets = [];
+  for (const p of PERIODS) {
+    if (f[`unlimited_${p}`].checked) { sets.push({ period: p, amount: null }); continue; }
+    const inp = f[`dollars_${p}`];
+    if (!inp.value.trim()) continue;
+    const amount = dollarsToCents(inp.value);
+    if (amount === null) { fieldError(inp, "ドルの金額で、小数2桁まで入れてください（例: 100 や 12.50）。無制限にするなら「上限なし」を選んでください"); return; }
+    sets.push({ period: p, amount });
   }
-  fieldError(f.dollars, null);
-  const scope = type === "organization" ? { type } : type === "user" ? { type, user_id: f.target.value } : { type: "rbac_group", rbac_group_id: f.target.value };
+  if (!sets.length) { fieldError(f.dollars_daily, "日・週・月のどれかに金額を入れるか、「上限なし」を選んでください"); return; }
+  const scope = limitScope(f);
   const who = type === "organization" ? "全社の既定値" : f.target.selectedOptions[0].textContent;
   const per1 = type === "rbac_group" || type === "tag" ? "（1人あたり）" : "";
-  if (!(await confirmDlg("上限を設定", `${who}${per1} の${PERIOD_JA[f.period.value]}の上限を ${limitText(amount)} にします。${per1 ? "この部署・グループの一人ひとりに効きます。" : ""}すぐに効きます。`, "設定"))) return;
+  if (!(await confirmDlg("上限を設定", `${who}${per1} の${limitPhrase(sets)} にします。${per1 ? "この部署・グループの一人ひとりに効きます。" : ""}すぐに効きます。`, "設定"))) return;
   await guard($("button[type=submit]", f), async () => {
-    await api("POST", "limits", { scope, period: f.period.value, amount });
-    toast(`${who} の${PERIOD_JA[f.period.value]}の上限を ${limitText(amount)} にしました`);
-    f.dollars.value = "";
-    await renderLimits();
+    const done = [];
+    try {
+      for (const x of sets) {
+        try { await api("POST", "limits", { scope, period: x.period, amount: x.amount }); } catch (err) {
+          throw new Error(`${done.length ? `${limitPhrase(done)} にしました。` : ""}${PERIOD_JA[x.period]}の上限は設定できませんでした: ${err.message}`);
+        }
+        done.push(x);
+      }
+      toast(`${who} の${limitPhrase(sets)} にしました`);
+    } finally {
+      for (const x of done) { f[`dollars_${x.period}`].value = ""; f[`unlimited_${x.period}`].checked = false; f[`dollars_${x.period}`].disabled = false; }
+      if (done.length) await renderLimits();
+    }
   });
 });
 
@@ -1213,7 +1432,10 @@ async function pollApply() {
   else if (r.state === "ng") res.replaceChildren(h("div", { class: "msg err" }, "反映に失敗しました。利用者の設定は前のままです。下の実行ログの NG の行を見て直してから、もう一度反映してください。"));
   else if (r.state === "running") res.replaceChildren(h("div", { class: "msg run" }, `${fmtTime(r.started)} に開始しました。`));
   else res.replaceChildren();
-  if (finished) { if (S.tab === "apply") drawApplyDiff(); }
+  if (finished) {
+    if (S.tab === "apply") drawApplyDiff();
+    else toast(r.state === "ok" ? "反映が終わりました" : "反映に失敗しました。「反映」の画面で実行ログを確かめてください", r.state === "ok" ? "ok" : "warn");
+  }
   else if (was !== r.state && S.tab === "apply" && S.policies) drawApplyDiff();
   updateChrome();
   if (r.state === "running") applyTimer = setTimeout(() => pollApply().catch(() => {}), 2500);

@@ -132,6 +132,14 @@ test("実行中に画面を読み込み直しても、続きを追える", async
   await expect(page.locator("#applyLog")).toContainText("=== Deploy Complete ===");
 });
 
+test("ほかの画面にいても、反映が終わったことを知らせる", async ({ page }) => {
+  env.setDeploy({ rc: 0, sleep: 3 });
+  await startApply(page);
+  await expect(page.locator("#applyMark")).toHaveText("実行中");
+  await ui.tab(page, "home");
+  await expect(page.locator("#toast")).toContainText("反映が終わりました", { timeout: 45_000 });
+});
+
 test("判定の順番だけを変えたときは、順番で比べる表を開いて出す", async ({ page }) => {
   await ui.tab(page, "groups");
   await page.locator("#orderBox summary").click();

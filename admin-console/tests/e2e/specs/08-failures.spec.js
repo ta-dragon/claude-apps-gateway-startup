@@ -40,10 +40,10 @@ test("ユーザーの追加に失敗したら、エラーを出して入力を�
   env.setMockFail("admin-create-user");
   await ui.open(page, url, "users");
   await page.locator("#tab-users details.adder summary").click();
-  await page.locator("#addUser input[name=email]").fill("ng@example.co.jp");
+  await page.locator("#addUser [name=email]").fill("ng@example.co.jp");
   await page.locator("#addUser").getByRole("button", { name: "追加して招待メールを送る" }).click();
   await ui.expectError(page, "InternalErrorException");
-  await expect(page.locator("#addUser input[name=email]")).toHaveValue("ng@example.co.jp");
+  await expect(page.locator("#addUser [name=email]")).toHaveValue("ng@example.co.jp");
   await expect(page.locator("#addUser button[type=submit]")).toBeEnabled();
 });
 

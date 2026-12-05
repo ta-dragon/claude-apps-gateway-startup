@@ -92,7 +92,7 @@ test("所属: ユーザーを追加するときに部署を選べる", async ({ 
   await ui.tab(page, "users");
   await page.getByText("ユーザーを追加").click();
   const f = page.locator("#addUser");
-  await f.locator("input[name=email]").fill("t1@example.co.jp");
+  await f.locator("[name=email]").fill("t1@example.co.jp");
   await f.locator("select[name=tag]").selectOption({ label: "営業部" });
   await f.getByRole("button", { name: "追加して招待メールを送る" }).click();
   await ui.expectToast(page, "t1@example.co.jp を追加しました");
@@ -122,12 +122,22 @@ test("目安額: 使用率の色と、タブ・ホームの印", async ({ page }
 
 test("編集: 目安額の形を確かめ、表示名を変える", async ({ page }) => {
   await tagRow(page, "営業部").getByRole("button", { name: "営業部 の目安と表示名を変更" }).click();
-  await page.locator("#dlgBody label").filter({ hasText: "今月の目安" }).locator("input").fill("abc");
-  await ui.confirm(page, { ok: "保存" });
-  await ui.expectError(page, "目安はドルの金額で、小数2桁まで入れてください");
-  await tagRow(page, "営業部").getByRole("button", { name: "営業部 の目安と表示名を変更" }).click();
-  await page.locator("#dlgBody label").filter({ hasText: "表示名" }).locator("input").fill("営業本部");
-  await page.locator("#dlgBody label").filter({ hasText: "今月の目安" }).locator("input").fill("");
+  const budget = page.locator("#dlgBody label").filter({ hasText: "今月の目安" }).locator("input");
+  const label = page.locator("#dlgBody label").filter({ hasText: "表示名" }).locator("input");
+  await budget.fill("abc");
+  await page.locator("#dlgOk").click();
+  // ダイアログは閉じず、入力欄の下にエラーを出す。入力は残る
+  await expect(page.locator("#dlg")).toBeVisible();
+  await expect(page.locator("#dlgBody .ferr")).toHaveText("目安はドルの金額で、小数2桁まで入れてください（例: 500 や 120.50）");
+  await expect(budget).toHaveAttribute("aria-invalid", "true");
+  await expect(budget).toHaveValue("abc");
+  await label.fill("");
+  await budget.fill("");
+  await page.locator("#dlgOk").click();
+  await expect(page.locator("#dlgBody .ferr")).toHaveText("表示名を入れてください（例: 営業部）");
+  await ui.expectNoError(page);
+  // そのまま直して保存できる
+  await label.fill("営業本部");
   await ui.confirm(page, { ok: "保存" });
   await ui.expectToast(page, "営業本部 を保存しました");
   await expect(tagRow(page, "営業本部").locator("td.muted")).toHaveText("なし");

@@ -28,6 +28,7 @@
 </nav>
 <div id="alert" role="alert" hidden><p id="alertText"></p><button id="alertClose" type="button" class="ghost">閉じる</button></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<p id="srStatus" class="sr" role="status" aria-live="polite"></p>
 <main>
 
 <section id="tab-home" class="tab" role="tabpanel" aria-labelledby="t-home">
@@ -64,14 +65,15 @@
 </section>
 
 <section id="tab-users" class="tab" role="tabpanel" aria-labelledby="t-users" hidden>
+  <h2 class="sr">ユーザー</h2>
   <details class="adder">
     <summary>ユーザーを追加</summary>
     <form id="addUser" class="row" novalidate>
-      <label>メールアドレス <input name="email" type="email" required autocomplete="off" placeholder="例: yamada@example.co.jp" aria-describedby="addUserNote"></label>
+      <label>メールアドレス（何人でも。1行に1人） <textarea name="email" rows="2" required autocomplete="off" spellcheck="false" placeholder="例: yamada@example.co.jp" aria-describedby="addUserNote"></textarea></label>
       <fieldset><legend>グループ</legend><span class="groupChecks"></span></fieldset>
       <label>所属 <select name="tag" class="tagSelect"></select></label>
       <button type="submit">追加して招待メールを送る</button>
-      <p id="addUserNote" class="muted small">仮パスワード入りの招待メールが本人に届きます。Cognito の既定のメール送信は1日50通までです。</p>
+      <p id="addUserNote" class="muted small">仮パスワード入りの招待メールが本人に届きます。何人か並べると、同じグループと所属でまとめて追加します（Excel の列を貼り付けても構いません）。Cognito の既定のメール送信は1日50通までです。</p>
     </form>
   </details>
   <div class="bar">
@@ -79,9 +81,18 @@
     <span class="spacer"></span>
     <button class="ghost" data-reload="users" type="button">再読み込み</button>
   </div>
+  <div id="bulkBar" class="bulkbar" hidden>
+    <span id="bulkCount" class="strong"></span>
+    <button id="bulkGroups" type="button">グループと所属を変更</button>
+    <button id="bulkDisable" class="ghost" type="button">無効化</button>
+    <button id="bulkEnable" class="ghost" type="button">有効化</button>
+    <span class="spacer"></span>
+    <button id="bulkClear" class="ghost" type="button">選ぶのをやめる</button>
+  </div>
   <div class="scroll">
   <table class="list" id="userTable">
     <thead><tr>
+      <th scope="col" class="sel"><input id="selAll" type="checkbox" aria-label="表示中のユーザーをすべて選ぶ"></th>
       <th scope="col">メールアドレス</th><th scope="col">状態</th><th scope="col">グループ</th><th scope="col">所属</th>
       <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="daily" type="button">今日</button></th>
       <th scope="col" class="num" aria-sort="none"><button class="sort" data-sort="weekly" type="button">今週</button></th>
@@ -95,6 +106,7 @@
 </section>
 
 <section id="tab-groups" class="tab" role="tabpanel" aria-labelledby="t-groups" hidden>
+  <h2 class="sr">グループとモデル</h2>
   <details class="adder">
     <summary>グループを追加</summary>
     <form id="addGroup" class="row" novalidate>
@@ -113,13 +125,6 @@
     <tbody id="groupRows"></tbody>
   </table>
   </div>
-  <div id="saveBar" class="savebar">
-    <span id="draftState" class="muted"></span>
-    <span class="spacer"></span>
-    <button id="resetPolicies" class="ghost" type="button">変更を取り消す</button>
-    <button id="savePolicies" type="button">保存</button>
-  </div>
-  <p class="muted small note">上限の「—」は未設定で、全社の既定値が効きます。グループの利用額は、その日に所属していたメンバーの合計です（複数のグループに入っている人は、それぞれに数えます）。モデルを保存すると、gateway.yaml.template の managed.policies を書き換えます（元のファイルは data/backups に控えます）。</p>
   <details id="orderBox" class="card order">
     <summary>判定の順番（2つ以上のグループに入っている人のモデル）</summary>
     <p class="lead">2つ以上のグループに入っている人は、上の行から順に見て、最初に当てはまった行のモデルを使います。どの行にも当てはまらない人は、最後の「グループに入っていない人」のモデルを使います。上の表で変えた内容もここに出ます。</p>
@@ -132,9 +137,17 @@
     <p id="unmatched" class="muted small"></p>
     <div class="bar"><button id="addPolicy" class="ghost" type="button">行を追加</button></div>
   </details>
+  <div id="saveBar" class="savebar">
+    <span id="draftState" class="muted"></span>
+    <span class="spacer"></span>
+    <button id="resetPolicies" class="ghost" type="button">変更を取り消す</button>
+    <button id="savePolicies" type="button">保存</button>
+  </div>
+  <p class="muted small note">上限の「—」は未設定で、全社の既定値が効きます。グループの利用額は、その日に所属していたメンバーの合計です（複数のグループに入っている人は、それぞれに数えます）。モデルを保存すると、gateway.yaml.template の managed.policies を書き換えます（元のファイルは data/backups に控えます）。</p>
 </section>
 
 <section id="tab-tags" class="tab" role="tabpanel" aria-labelledby="t-tags" hidden>
+  <h2 class="sr">部署</h2>
   <details class="adder">
     <summary>部署を追加</summary>
     <form id="addTag" class="row" novalidate>
@@ -189,10 +202,24 @@
     <label>対象
       <select name="type"><option value="user">ユーザー</option><option value="rbac_group">グループ（1人あたり）</option><option value="tag">部署（1人あたり）</option><option value="organization">全社の既定値</option></select></label>
     <label id="limitTarget"><span id="limitTargetLabel">ユーザー</span> <select name="target"></select></label>
-    <label>期間
-      <select name="period"><option value="daily">日（毎日 9:00 JST に戻る）</option><option value="weekly">週（月曜 9:00 JST）</option><option value="monthly" selected>月（1日 9:00 JST）</option></select></label>
-    <label>上限（ドル） <input name="dollars" type="text" inputmode="decimal" placeholder="例: 100" autocomplete="off"></label>
-    <label class="check"><input name="unlimited" type="checkbox"> 上限なしにする</label>
+    <fieldset class="periods">
+      <legend>上限（ドル）。空欄の期間は今のまま変えません</legend>
+      <div class="per">
+        <label>日（毎日 9:00 JST に戻る） <input name="dollars_daily" type="text" inputmode="decimal" placeholder="変えない" autocomplete="off" aria-describedby="now-daily"></label>
+        <label class="check"><input name="unlimited_daily" type="checkbox"> 上限なし</label>
+        <span id="now-daily" class="now muted small"></span>
+      </div>
+      <div class="per">
+        <label>週（月曜 9:00 JST に戻る） <input name="dollars_weekly" type="text" inputmode="decimal" placeholder="変えない" autocomplete="off" aria-describedby="now-weekly"></label>
+        <label class="check"><input name="unlimited_weekly" type="checkbox"> 上限なし</label>
+        <span id="now-weekly" class="now muted small"></span>
+      </div>
+      <div class="per">
+        <label>月（1日 9:00 JST に戻る） <input name="dollars_monthly" type="text" inputmode="decimal" placeholder="変えない" autocomplete="off" aria-describedby="now-monthly"></label>
+        <label class="check"><input name="unlimited_monthly" type="checkbox"> 上限なし</label>
+        <span id="now-monthly" class="now muted small"></span>
+      </div>
+    </fieldset>
     <button type="submit">設定</button>
     <p class="muted small">同じ対象・同じ期間にもう一度設定すると上書きします。すぐに効きます（再デプロイは不要）。</p>
   </form>
@@ -215,7 +242,7 @@
 
 <section id="tab-apply" class="tab" role="tabpanel" aria-labelledby="t-apply" hidden>
   <div class="card applycard">
-    <p id="applyHead" class="apply-head">読み込み中…</p>
+    <h2 id="applyHead" class="apply-head">読み込み中…</h2>
     <p id="applySub" class="muted"></p>
     <div id="applyResult"></div>
     <ol id="applySteps" class="steps" aria-label="モデル設定が利用者に届くまで">

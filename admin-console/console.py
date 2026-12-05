@@ -3,7 +3,7 @@
 
 使い方（WSL のターミナルで、AWS_PROFILE と AWS_REGION を設定し VPN に接続してから）:
     python3 console.py
-表示された http://127.0.0.1:8765/?t=... をブラウザで開く。
+表示された http://127.0.0.1:18765/?t=... をブラウザで開く。
 
 必要なもの: Python 3.10 以上、PyYAML（python3-yaml）、AWS CLI v2。追加のインストールは不要。
 """
