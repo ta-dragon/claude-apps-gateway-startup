@@ -5,7 +5,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const PERIODS = ["daily", "weekly", "monthly"];
 const PERIOD_JA = { daily: "日", weekly: "週", monthly: "月" };
-const TABS = ["users", "groups", "tags", "models", "report", "limits", "apply"];
+const TABS = ["home", "users", "groups", "tags", "report", "limits", "apply"];
 
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
@@ -160,7 +160,7 @@ function resetDraft() {
   S.draftBase = S.policies.policies.map(toDraft);
   S.draftEtag = S.policies.etag;
 }
-const keyOf = (d) => JSON.stringify((d || []).map((p) => [p.src, p.groups, p.models]));
+const keyOf = (d) => JSON.stringify((d || []).map((p) => [p.src, p.groups, [...p.models].sort()]));
 const isDirty = () => !!S.draft && keyOf(S.draft) !== keyOf(S.draftBase);
 
 window.addEventListener("beforeunload", (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ""; } });
@@ -178,7 +178,7 @@ function updateChrome() {
   const chip = $("#statusChip");
   let text = null, go = null, cls = "chip";
   if (running) { text = "反映を実行中…"; go = "apply"; cls += " run"; }
-  else if (dirty) { text = "モデル設定に未保存の変更があります"; go = "models"; cls += " warn"; }
+  else if (dirty) { text = "モデルに未保存の変更があります"; go = "groups"; cls += " warn"; }
   else if (pending) { text = S.policies.deployed ? "保存済みで未反映の変更があります" : "反映の記録がありません"; go = "apply"; cls += " warn"; }
   chip.hidden = !text;
   if (text) { chip.textContent = text; chip.className = cls; chip.onclick = () => showTab(go); }
@@ -186,7 +186,7 @@ function updateChrome() {
 
 // ---------------------------------------------------------------- タブ（矢印キーで移動できる）
 window.addEventListener("hashchange", () => {
-  const n = location.hash.slice(1);
+  const n = location.hash.slice(1) === "models" ? "groups" : location.hash.slice(1);
   if (TABS.includes(n) && n !== S.tab) showTab(n);
 });
 $("#tabs").addEventListener("keydown", (e) => {
@@ -213,9 +213,149 @@ function showTab(name) {
 }
 
 const RENDER = {
-  users: renderUsers, groups: renderGroups, tags: renderTags, models: renderModels, report: renderReport,
+  home: renderHome, users: renderUsers, groups: renderGroups, tags: renderTags, report: renderReport,
   limits: renderLimits, apply: renderApply,
 };
+
+// ---------------------------------------------------------------- ホーム（ダッシュボード）
+const mdLabel = (s) => `${Number(s.slice(5, 7))}/${Number(s.slice(8, 10))}`;
+// 目盛りの最大値（1・2・2.5・5 の10のべき乗倍）
+function niceMax(v) {
+  if (!(v > 0)) return 100;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+const axisUsd = (c) => "$" + Number((c / 100).toFixed(2)).toLocaleString("en-US");
+
+async function renderHome() {
+  $("#homeInfo").textContent = "読み込み中…";
+  const [d] = await Promise.all([api("GET", "dashboard"), loadPolicies()]);
+  S.home = d;
+  setTags(d.tags);
+  drawHome();
+}
+
+function drawHome() {
+  const d = S.home;
+  $("#homeInfo").textContent = `集計時刻 ${fmtTime(d.refreshed)}`;
+  // 今月の合計と、このペースでの月末の見込み
+  const m = d.totals.monthly;
+  const today = d.daily[d.daily.length - 1].date;
+  const day = Number(today.slice(8, 10));
+  const dim = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate();
+  $("#heroAmount").textContent = usd(m);
+  $("#heroSub").textContent = `${Number(today.slice(5, 7))}月1日 9:00 からの合計` + (day >= 3 && m > 0 && day < dim ? `。このペースなら月末に約 ${usd((m / day) * dim)}` : "");
+  const u = d.users;
+  const stat = (k, v, sub) => h("div", {}, h("dt", {}, k), h("dd", {}, v), h("div", { class: "sub" }, sub));
+  $("#heroStats").replaceChildren(
+    stat("今日", usd(d.totals.daily), "9:00 から"),
+    stat("今週", usd(d.totals.weekly), "月曜 9:00 から"),
+    stat("今月使った人", `${u.activeMonth} 人`, `登録 ${u.total} 人（招待中 ${u.invited}・無効 ${u.disabled}）`));
+  drawAttention(d);
+  drawDaily(d.daily);
+  // よく使った人
+  const top = d.topUsers, tmax = top.length ? top[0].cents : 0;
+  $("#topUsers").replaceChildren(...(top.length ? top.map((x) => h("li", {},
+    h("span", { class: "who", title: x.email }, x.email + (x.deleted ? "（削除済み）" : "")),
+    h("span", { class: "track", "aria-hidden": "true" }, h("span", { class: "fill", "data-w": tmax ? (x.cents / tmax) * 100 : 0 })),
+    h("span", { class: "val" }, usd(x.cents)))) : [h("li", { class: "empty" }, "今月の利用はまだありません。")]));
+  $("#topMore").textContent = u.activeMonth > top.length ? `ほか ${u.activeMonth - top.length} 人。全員の金額は「利用料」で見られます。` : "";
+  for (const f of $$("#topUsers .fill")) f.style.width = Math.max(Number(f.dataset.w), 0.5) + "%";
+  // グループ別
+  const gs = [...d.groups].sort((a, b) => (b.usage.monthly || 0) - (a.usage.monthly || 0));
+  const grows = gs.map((g) => h("tr", {}, h("td", { class: "strong" }, ...groupLabel(g.name)), h("td", { class: "num" }, g.members),
+    h("td", { class: "num" }, usd(g.usage.daily || 0)), h("td", { class: "num" }, usd(g.usage.monthly || 0))));
+  if (d.ungrouped && d.ungrouped.monthly) grows.push(h("tr", { class: "muted" }, h("td", {}, "グループの記録なし"), h("td", {}), h("td", { class: "num" }, usd(d.ungrouped.daily || 0)), h("td", { class: "num" }, usd(d.ungrouped.monthly || 0))));
+  $("#homeGroups").replaceChildren(...(grows.length ? grows : [h("tr", {}, h("td", { colspan: 4, class: "empty" }, "グループがありません。"))]));
+  // 部署別（いちばん上の部署）
+  const tops = tagTree().filter((t) => t.depth === 0).map((t0) => d.tags.find((x) => x.name === t0.name)).filter(Boolean);
+  $("#homeTags").replaceChildren(...(tops.length ? tops.map((t) => {
+    const used = Number(t.usage.monthly || 0), cap = t.budget ? Number(t.budget) : 0;
+    const pct = cap > 0 ? Math.round((used / cap) * 100) : null;
+    const lvl = pct === null ? "" : pct >= 100 ? "over" : pct >= 80 ? "near" : "";
+    return h("li", { class: "budget " + lvl },
+      h("div", { class: "budgetText" }, h("span", { class: "strong" }, t.label), h("span", { class: "num" }, usd(used) + (cap ? ` / ${usd(cap)}` : ""))),
+      cap ? h("div", { class: "meter", role: "img", "aria-label": `目安の${pct}%` }, h("span", { "data-pct": Math.min(pct, 100) })) : "",
+      h("div", { class: "muted small" }, `${t.members} 人`, pct === null ? "・目安なし" : h("span", { class: "pct" }, `・目安の ${pct}%`)));
+  }) : [h("li", { class: "empty" }, "部署はまだありません。「部署」で作れます。")]));
+  for (const s of $$("#homeTags .meter span")) s.style.width = s.dataset.pct + "%";
+}
+
+// 確認が必要なこと。急ぐものから並べる
+function drawAttention(d) {
+  const items = [];
+  const add = (kind, label, text, btn, go) => items.push(h("li", {}, h("span", { class: "tag " + kind }, label), h("span", { class: "what" }, text),
+    btn ? h("button", { class: "ghost", type: "button", onclick: go }, btn) : ""));
+  const pol = S.policies;
+  if (S.apply.state === "running") add("run", "反映中", `モデル設定を利用者に反映しています（${fmtTime(S.apply.started)} に開始）。`, "反映の画面へ", () => showTab("apply"));
+  else if (S.apply.state === "ng") add("err", "反映失敗", "前回の反映が失敗しました。利用者のモデル設定は前のままです。", "反映の画面へ", () => showTab("apply"));
+  if (isDirty()) add("warn", "未保存", "グループのモデル設定に、まだ保存していない変更があります。", "グループの画面へ", () => showTab("groups"));
+  if (pol && pol.pending && S.apply.state !== "running") {
+    const n = deployRows().filter((r) => r.changed).length;
+    add("warn", "未反映", !pol.deployed ? "この管理画面から反映した記録がありません。今の利用者の設定と一致しているか分かりません。"
+      : n ? `保存したモデル設定のうち ${n} 件が、まだ利用者に届いていません。` : "保存したモデル設定（判定の順番）が、まだ利用者に届いていません。", "反映の画面へ", () => showTab("apply"));
+  }
+  const near = d.nearLimit;
+  for (const x of near.slice(0, 5)) {
+    const over = x.pct >= 100;
+    add(over ? "err" : "warn", over ? "上限到達" : "上限間近",
+      `${x.email} が${PERIOD_JA[x.period]}の上限の ${x.pct}%（${usd(x.spend)} / ${usd(x.limit)}）を使っています。${over ? "この期間が終わるまで使えません。" : ""}`,
+      "上限を見る", () => gotoLimit("user", x.sub));
+  }
+  if (near.length > 5) add("warn", "上限間近", `ほかに ${near.length - 5} 人が上限の 80% を超えています。`, "ユーザーの画面へ", () => showTab("users"));
+  for (const t of d.tags.filter((x) => x.budget)) {
+    const pct = Math.round((Number(t.usage.monthly || 0) / Number(t.budget)) * 100);
+    if (pct >= 80) add(pct >= 100 ? "err" : "warn", pct >= 100 ? "目安超え" : "目安間近",
+      `${tagLabel(t.name)} が今月の目安の ${pct}%（${usd(t.usage.monthly || 0)} / ${usd(t.budget)}）です。目安を超えても利用は止まりません。`, "部署の画面へ", () => showTab("tags"));
+  }
+  if (d.users.invited) add("info", "招待中", `${d.users.invited} 人が、まだ初回のサインインをしていません。`, "ユーザーの画面へ", () => showTab("users"));
+  if (d.users.noGroup) add("info", "グループなし", `${d.users.noGroup} 人がどのグループにも入っていません（既定のモデルを使います）。`, "ユーザーの画面へ", () => showTab("users"));
+  if (!Object.keys(d.orgLimits || {}).length) add("info", "既定の上限なし", "全社の既定の上限が未設定です。個人・グループ・部署の上限がない人は、無制限に使えます。", "上限の画面へ", () => showTab("limits"));
+  $("#attnList").replaceChildren(...(items.length ? items : [h("li", { class: "none" }, "確認が必要なことはありません。")]));
+}
+
+// 日ごとの利用額（縦棒）。マウスを重ねるか、矢印キーで1日ずつ金額を出す
+function drawDaily(daily) {
+  const n = daily.length;
+  const peak = daily.reduce((a, x) => (x.cents > a.cents ? x : a), daily[0]);
+  const max = niceMax(peak.cents);
+  const sum = daily.reduce((a, x) => a + x.cents, 0);
+  const box = $("#dailyChart");
+  const ticks = [0, max / 2, max];
+  const tip = h("div", { class: "ctip", hidden: true });
+  const cols = h("div", { class: "cols" }, ...daily.map((x, i) => h("div", { class: "col", "data-i": i }, h("span", { class: "bar", "data-h": (x.cents / max) * 100 }))));
+  const plot = h("div", { class: "plot" }, ...ticks.slice(1).map((t) => h("span", { class: "gl", "data-b": (t / max) * 100 })), cols, tip);
+  const yax = h("div", { class: "yaxis", "aria-hidden": "true" }, ...ticks.map((t) => h("span", { "data-b": (t / max) * 100 }, axisUsd(t))));
+  const xax = h("div", { class: "xaxis", "aria-hidden": "true" }, ...daily.map((x, i) => h("span", {}, i === n - 1 ? "今日" : (n - 1 - i) % 7 === 0 ? mdLabel(x.date) : "")));
+  box.replaceChildren(yax, plot, h("span"), xax);
+  for (const el of $$("[data-b]", box)) el.style.bottom = el.dataset.b + "%";
+  for (const el of $$(".bar", box)) { const v = Number(el.dataset.h); el.style.height = v > 0 ? `max(${v}%, 2px)` : "0"; }
+  box.setAttribute("aria-label", `${mdLabel(daily[0].date)} から今日までの日ごとの利用額。合計 ${usd(sum)}、いちばん多い日は ${mdLabel(peak.date)} の ${usd(peak.cents)}。数値は「表で見る」で確認できます。`);
+  let cur = -1;
+  const show = (i) => {
+    for (const c of $$(".col.on", cols)) c.classList.remove("on");
+    cur = i;
+    if (i < 0) { tip.hidden = true; return; }
+    const x = daily[i];
+    cols.children[i].classList.add("on");
+    tip.textContent = `${mdLabel(x.date)}${i === n - 1 ? "（今日・途中）" : ""}  ${usd(x.cents)}`;
+    tip.hidden = false;
+    tip.style.left = ((i + 0.5) / n) * 100 + "%";
+    tip.style.bottom = `calc(${Math.min((x.cents / max) * 100, 100)}% + 8px)`;
+    tip.className = "ctip" + (i < 3 ? " l" : i > n - 4 ? " r" : "");
+  };
+  cols.onmouseover = (e) => { const c = e.target.closest(".col"); if (c) show(Number(c.dataset.i)); };
+  cols.onmouseleave = () => show(document.activeElement === box ? cur : -1);
+  box.onfocus = () => show(cur < 0 ? n - 1 : cur);
+  box.onblur = () => show(-1);
+  box.onkeydown = (e) => {
+    const k = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (e.key === "Home") { e.preventDefault(); show(0); } else if (e.key === "End") { e.preventDefault(); show(n - 1); } else if (k) { e.preventDefault(); show(Math.min(n - 1, Math.max(0, (cur < 0 ? n - 1 : cur) + k))); }
+  };
+  $("#chartSub").textContent = `${mdLabel(daily[0].date)} 〜 今日の ${n} 日間・合計 ${usd(sum)}。棒にマウスを重ねると金額が出ます。`;
+  $("#dailyRows").replaceChildren(...[...daily].reverse().map((x, i) => h("tr", {}, h("td", {}, x.date + (i === 0 ? "（今日・途中）" : "")), h("td", { class: "num" }, usd(x.cents)))));
+}
 
 // ---------------------------------------------------------------- ユーザー
 function groupChecks(container, groups, checked = []) {
@@ -264,7 +404,7 @@ function drawUsers() {
     return h("tr", { class: u.enabled ? "" : "off" },
       h("td", { class: "strong" }, who),
       h("td", {}, h("span", { class: "tag " + (u.enabled ? (status === "招待中" ? "wait" : "on") : "offtag") }, status)),
-      h("td", {}, u.groups.length ? u.groups.flatMap((g, i) => [i ? ", " : "", ...groupLabel(g)]) : h("span", { class: "muted" }, "なし（基本ポリシー）")),
+      h("td", {}, u.groups.length ? u.groups.flatMap((g, i) => [i ? ", " : "", ...groupLabel(g)]) : h("span", { class: "muted" }, "なし（既定のモデル）")),
       h("td", {}, userTag(u) ? tagLabel(userTag(u)) : h("span", { class: "muted" }, "なし")),
       // ゲートウェイから値を受け取れなかった人は $0.00 ではなく「未取得」と出す
       ...PERIODS.map((p) => h("td", { class: "num" }, u.usage[p] ? usd(u.usage[p].spend) : h("span", { class: "muted", title: "ゲートウェイから利用額を受け取れませんでした。再読み込みしてください" }, "未取得"))),
@@ -295,7 +435,7 @@ async function editUserGroups(u) {
   fillTagSelect(sel, userTag(u));
   const body = h("div", {}, h("p", { class: "strong" }, u.email),
     h("fieldset", {}, h("legend", {}, "グループ（使えるモデル）"), box),
-    h("p", { class: "muted small" }, "どれにも入れないと、基本ポリシーのモデルと全社の上限になります。"),
+    h("p", { class: "muted small" }, "どれにも入れないと、既定のモデルと全社の上限になります。"),
     h("label", { class: "confirm" }, "所属（部署）", sel),
     h("p", { class: "muted small" }, "選んだ部署の上にある部署すべてにも入ります。本人の次のトークン更新（最大1時間）で効きます。"));
   if (!(await confirmDlg("グループと所属を変更", body, "変更"))) return;
@@ -346,32 +486,95 @@ $("#addUser").addEventListener("submit", async (e) => {
 });
 $("#userFilter").addEventListener("input", () => S.users && drawUsers());
 
-// ---------------------------------------------------------------- グループ
-function modelsForGroup(pol, g) {
-  const hit = pol.policies.find((p) => !p.all && p.groups.includes(g));
-  const base = pol.policies[pol.policies.length - 1];
-  return hit ? { models: hit.models, via: null } : { models: base ? base.models : [], via: "基本ポリシー" };
-}
+// ---------------------------------------------------------------- グループとモデル
+// グループの表で、使えるモデルをグループごとに直接変える。中身は「判定の順番」の表と同じ下書き（S.draft）
 const modelLabel = (id) => ((S.policies && S.policies.models.find((m) => m.id === id)) || { label: id }).label;
+const sameModels = (a, b) => JSON.stringify([...(a || [])].sort()) === JSON.stringify([...(b || [])].sort());
+const draftRowOf = (g) => S.draft.findIndex((p) => !p.all && p.groups.includes(g));
+
+// そのグループのモデルを変える。他のグループと共通の行なら、そのグループだけの行を同じ位置に分けて作る
+function setGroupModels(g, models) {
+  const i = draftRowOf(g);
+  const row = { src: null, all: false, groups: [g], models, otherMatch: [] };
+  if (i < 0) S.draft.splice(S.draft.length - 1, 0, row);
+  else if (S.draft[i].groups.length === 1) S.draft[i].models = models;
+  else { S.draft[i].groups = S.draft[i].groups.filter((x) => x !== g); S.draft.splice(i, 0, row); }
+  tidyGroup(g);
+}
+// チェックを元に戻したときは、行の形も保存済みの形に戻す（未保存の印が残らないように）
+function tidyGroup(g) {
+  const i = draftRowOf(g);
+  if (i < 0) return;
+  const r = S.draft[i];
+  if (r.src !== null || r.groups.length !== 1) return;
+  const b = S.draftBase.find((p) => !p.all && p.groups.includes(g));
+  if (!b) { if (sameModels(r.models, S.draft[S.draft.length - 1].models)) S.draft.splice(i, 1); return; }
+  const orig = S.draft.find((p) => p.src === b.src);
+  if (orig && sameModels(r.models, orig.models)) {
+    orig.groups = b.groups.filter((x) => x === g || orig.groups.includes(x));
+    S.draft.splice(S.draft.indexOf(r), 1);
+  }
+}
+// 既定に戻す: そのグループを行から外す（行にそのグループしかなければ行ごと外す）
+function clearGroupModels(g) {
+  const i = draftRowOf(g);
+  if (i < 0) return;
+  if (S.draft[i].groups.length === 1) S.draft.splice(i, 1);
+  else S.draft[i].groups = S.draft[i].groups.filter((x) => x !== g);
+}
 
 async function renderGroups() {
-  loadingRow($("#groupRows"), 9);
+  loadingRow($("#groupRows"), 8);
   const [g, pol, lim] = await Promise.all([api("GET", "groups"), loadPolicies(), api("GET", "limits")]);
   S.groups = g; S.limits = lim;
   const mc = $("#addGroup .modelChecks");
   if (!mc.children.length) mc.replaceChildren(...pol.models.map((m) => h("label", { class: "check" }, h("input", { type: "checkbox", value: m.id }), " ", m.label)));
+  drawPolicies();
+}
+
+// モデルのチェック欄。onPick に選んだモデルの一覧を渡す
+function modelBoxes(idBase, label, models, onPick, disabled = false) {
+  const all = S.policies.models;
+  return h("div", { class: "checks", role: "group", "aria-label": label }, ...all.map((m) => h("label", { class: "check" },
+    h("input", { type: "checkbox", id: `${idBase}-${m.id}`, checked: models.includes(m.id), disabled, onchange: (e) => {
+      onPick(all.map((x) => x.id).filter((id) => (id === m.id ? e.target.checked : models.includes(id))));
+    } }), " ", m.label)));
+}
+
+function drawGroups() {
+  const pol = S.policies, g = S.groups, lim = S.limits;
+  const dep = pol.deployed ? normDeployed(pol.deployed) : null;
+  const focused = document.activeElement && document.activeElement.id;
+  const stateTags = (now, saved, live) => [
+    !sameModels(now, saved) ? h("span", { class: "tag chg" }, "未保存") : "",
+    dep && sameModels(now, saved) && !sameModels(saved, live) ? h("span", { class: "tag pend", title: "保存済みですが、まだ利用者に届いていません。「反映（デプロイ）」で届けます" }, "反映待ち") : "",
+  ];
+  const redraw = () => drawPolicies();
   const rows = g.groups.map((gr) => {
-    const mm = modelsForGroup(pol, gr.name);
+    const i = draftRowOf(gr.name);
+    const row = i >= 0 ? S.draft[i] : null;
+    const now = modelsIn(S.draft, gr.name), saved = modelsIn(S.draftBase, gr.name), live = modelsIn(dep, gr.name);
+    const locked = !!(row && row.otherMatch.length);
     const lims = PERIODS.map((p) => {
       const l = lim.limits.find((x) => x.scope.type === "rbac_group" && x.scope.rbac_group_id === gr.name && x.period === p);
       return l ? limitText(l.amount) : "—";
     }).join(" ／ ");
-    const usedIn = pol.policies.some((p) => p.groups.includes(gr.name));
-    const live = (pol.deployedGroups || []).includes(gr.name);
-    const block = gr.members > 0 ? `所属 ${gr.members} 人` : usedIn ? "モデル設定で使用中" : live ? "反映済みの設定に残っています（反映すると消せます）" : adminGroups().has(gr.name) ? "管理者グループ" : null;
-    return h("tr", {},
-      h("td", { class: "strong" }, ...groupLabel(gr.name)), h("td", {}, gr.description), h("td", { class: "num" }, gr.members),
-      h("td", {}, mm.models.map(modelLabel).join(", "), mm.via ? h("span", { class: "muted small" }, `（${mm.via}）`) : ""),
+    const usedIn = S.draftBase.some((p) => p.groups.includes(gr.name));
+    const live2 = (pol.deployedGroups || []).includes(gr.name);
+    const block = gr.members > 0 ? `所属 ${gr.members} 人` : usedIn ? "モデルの設定で使用中（「既定に戻す」を保存すると消せます）" : live2 ? "反映済みの設定に残っています（反映すると消せます）" : adminGroups().has(gr.name) ? "管理者グループ" : null;
+    const others = row ? row.groups.filter((x) => x !== gr.name) : [];
+    const changed = !sameModels(now, saved);
+    return h("tr", { class: changed ? "changed" : "" },
+      h("td", {}, h("div", { class: "strong" }, ...groupLabel(gr.name)), gr.description ? h("div", { class: "muted small" }, gr.description) : ""),
+      h("td", { class: "num" }, gr.members),
+      h("td", {},
+        modelBoxes(`gm-${gr.name}`, `${gr.name} の使えるモデル`, now, (ms) => { setGroupModels(gr.name, ms); redraw(); }, locked),
+        h("div", { class: "modelnote" }, ...stateTags(now, saved, live),
+          !now.length ? h("span", { class: "ferr" }, "モデルを1つ以上選びます") : "",
+          locked ? h("span", { class: "muted small" }, "グループ以外の条件があるため、下の「判定の順番」で変えます") :
+            !row ? h("span", { class: "muted small" }, "既定と同じ") :
+              [others.length ? h("span", { class: "muted small" }, `${others.join(", ")} と共通の設定（変えると、このグループだけの設定になります）`) : "",
+                h("button", { class: "link", type: "button", "aria-label": `${gr.name} のモデルを既定と同じにする`, onclick: () => { clearGroupModels(gr.name); redraw(); } }, "既定に戻す")])),
       h("td", { class: "small" }, lims),
       ...PERIODS.map((p) => h("td", { class: "num" }, usd(gr.usage[p] || 0))),
       h("td", { class: "actions" },
@@ -379,11 +582,21 @@ async function renderGroups() {
         block ? h("span", { class: "blocked", title: "削除するには先にこれを解消します" }, `削除不可：${block}`)
           : h("button", { class: "ghost danger", type: "button", "aria-label": `${gr.name} を削除`, onclick: (e) => deleteGroup(e.currentTarget, gr) }, "削除")));
   });
+  // 既定のモデル（どのグループにも入っていない人と、個別の設定がないグループの人）
+  const base = S.draft[S.draft.length - 1], baseSaved = S.draftBase[S.draftBase.length - 1];
+  const baseLive = dep ? (dep.find((p) => p.all) || { models: [] }).models : null;
+  rows.push(h("tr", { class: "baserow" + (sameModels(base.models, baseSaved.models) ? "" : " changed") },
+    h("td", {}, h("div", { class: "strong" }, "既定のモデル"), h("div", { class: "muted small" }, "グループに入っていない人と、個別の設定がないグループの人")),
+    h("td", { class: "num muted" }, "—"),
+    h("td", {}, modelBoxes("gm-default", "既定のモデル", base.models, (ms) => { base.models = ms; redraw(); }),
+      h("div", { class: "modelnote" }, ...stateTags(base.models, baseSaved.models, baseLive), !base.models.length ? h("span", { class: "ferr" }, "モデルを1つ以上選びます") : "")),
+    h("td", { class: "small muted" }, "全社の既定値"), h("td"), h("td"), h("td"), h("td")));
   if (Object.keys(g.ungrouped || {}).length) {
-    rows.push(h("tr", { class: "muted" }, h("td", {}, "グループの記録なし"), h("td", {}), h("td", {}), h("td", {}), h("td", {}),
+    rows.push(h("tr", { class: "muted" }, h("td", {}, "グループの記録なし"), h("td", {}), h("td", {}), h("td", {}),
       ...PERIODS.map((p) => h("td", { class: "num" }, usd(g.ungrouped[p] || 0))), h("td", {})));
   }
-  $("#groupRows").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 9, class: "empty" }, "グループがありません。「グループを追加」から作ります。"))]));
+  $("#groupRows").replaceChildren(...rows);
+  if (focused) { const el = document.getElementById(focused); if (el) el.focus(); }
 }
 
 async function deleteGroup(btn, g) {
@@ -405,9 +618,10 @@ $("#addGroup").addEventListener("submit", async (e) => {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) { fieldError(f.name, "英数字で始め、英数字と . _ - だけを使います（64文字以内）"); return; }
   fieldError(f.name, null);
   const models = $$(".modelChecks input:checked", f).map((i) => i.value);
+  if (models.length && isDirty()) { showError("モデルに未保存の変更があります。先に「保存」か「変更を取り消す」をしてから、モデルを選んでグループを追加します（モデルを選ばずに追加して、あとで表で選ぶこともできます）。"); return; }
   await guard($("button[type=submit]", f), async () => {
     const r = await api("POST", "groups", { name, description: f.description.value, models: models.length ? models : null });
-    toast(`${name} を追加しました`); showWarn(r);
+    toast(models.length ? `${name} を追加し、モデルを保存しました。利用者に届けるには「反映（デプロイ）」を実行します` : `${name} を追加しました`); showWarn(r);
     f.reset();
     await renderGroups();
   });
@@ -527,18 +741,13 @@ $("#addTag").addEventListener("submit", async (e) => {
   });
 });
 
-// ---------------------------------------------------------------- モデル（policies）
-async function renderModels() {
-  await loadPolicies();
-  drawPolicies();
-}
-
+// ---------------------------------------------------------------- 判定の順番（policies の行）と保存
 // 下書きと保存済みの差（行ごと）
 function draftChanges() {
   const base = new Map(S.draftBase.map((p, i) => [p.src, { p, i }]));
   const out = [];
   S.draft.forEach((p, i) => {
-    const name = p.all ? "基本ポリシー（上記以外の全員）" : (p.groups.join(", ") || "（グループ未入力）");
+    const name = p.all ? "既定のモデル（グループに入っていない人）" : (p.groups.join(", ") || "（グループ未入力）");
     if (p.src === null) { out.push({ i, kind: "追加", text: `${name}: ${p.models.map(modelLabel).join(", ")}` }); return; }
     const b = base.get(p.src);
     const parts = [];
@@ -551,6 +760,15 @@ function draftChanges() {
   });
   const kept = new Set(S.draft.map((p) => p.src));
   for (const b of S.draftBase) if (!kept.has(b.src)) out.push({ i: -1, kind: "削除", text: `${b.groups.join(", ")}: ${b.models.map(modelLabel).join(", ")}` });
+  return out;
+}
+// グループごとに、使えるモデルがどう変わるか（保存の確認画面用）
+function groupChanges() {
+  const names = [...new Set([...S.policies.knownGroups, ...S.draft.flatMap((p) => p.groups), ...S.draftBase.flatMap((p) => p.groups)])].filter((g) => !isTag(g));
+  const out = names.filter((g) => !sameModels(modelsIn(S.draftBase, g), modelsIn(S.draft, g)))
+    .map((g) => ({ name: g, before: modelsIn(S.draftBase, g), after: modelsIn(S.draft, g) }));
+  const b0 = S.draftBase[S.draftBase.length - 1].models, b1 = S.draft[S.draft.length - 1].models;
+  if (!sameModels(b0, b1)) out.push({ name: "既定のモデル", before: b0, after: b1 });
   return out;
 }
 
@@ -573,6 +791,9 @@ function drawPolicies() {
   if (pol.ng.length) msgs.push(h("div", { class: "msg err" }, "設定ファイルに問題があります: ", pol.ng.join(" / ")));
   if (pol.warn.length) msgs.push(h("div", { class: "msg warn" }, pol.warn.join(" / ")));
   if (S.draftEtag !== pol.etag) msgs.push(h("div", { class: "msg warn" }, "編集中に設定ファイルがほかで変更されました。保存すると失敗します。「変更を取り消す」で読み込み直してください。"));
+  if (!isDirty() && pol.pending && S.apply.state !== "running") msgs.push(h("div", { class: "msg warn row-msg" },
+    h("span", {}, pol.deployed ? "保存したモデルのうち、まだ利用者に届いていないものがあります（表の「反映待ち」）。" : "この管理画面から反映した記録がありません。保存済みのモデルが利用者に届いているか分かりません。"),
+    h("button", { class: "ghost", type: "button", onclick: () => showTab("apply") }, "反映の画面へ")));
   $("#policyMsgs").replaceChildren(...msgs);
   const changes = draftChanges();
   const changedRows = new Map(changes.filter((c) => c.i >= 0).map((c) => [c.i, c.kind]));
@@ -581,7 +802,7 @@ function drawPolicies() {
   $("#policyRows").replaceChildren(...S.draft.map((p, i) => {
     const pr = probs[i];
     const groupCell = p.all
-      ? h("td", {}, h("span", { class: "strong" }, "上記に当てはまらない全員（基本ポリシー）"), h("div", { class: "muted small" }, "グループ未設定の人もここに入ります。最後から動かせません。"))
+      ? h("td", {}, h("span", { class: "strong" }, "上のどの行にも当てはまらない人（既定のモデル）"), h("div", { class: "muted small" }, "グループに入っていない人もここに入ります。最後から動かせません。"))
       : h("td", {},
         h("input", {
           class: "groups", value: p.groups.join(", "), list: "groupList", placeholder: "例: claude-sales, claude-dev",
@@ -589,11 +810,7 @@ function drawPolicies() {
           onchange: (e) => { p.groups = e.target.value.split(",").map((s) => s.trim()).filter(Boolean); drawPolicies(); },
         }),
         p.otherMatch.length ? h("div", { class: "muted small" }, `グループ以外の条件（${p.otherMatch.join(", ")}）はそのまま残ります`) : "");
-    const modelCell = h("td", {}, h("div", { class: "checks", role: "group", "aria-label": `${i + 1}行目のモデル` }, ...pol.models.map((m) => h("label", { class: "check" },
-      h("input", { type: "checkbox", checked: p.models.includes(m.id), onchange: (e) => {
-        p.models = pol.models.map((x) => x.id).filter((id) => id === m.id ? e.target.checked : p.models.includes(id));
-        drawPolicies();
-      } }), " ", m.label))),
+    const modelCell = h("td", {}, modelBoxes(`pm-${i}`, `${i + 1}行目のモデル`, p.models, (ms) => { p.models = ms; drawPolicies(); }),
       ...pr.errs.map((x) => h("div", { class: "ferr" }, x)), ...pr.warns.map((x) => h("div", { class: "fwarn" }, x)));
     const ctl = p.all ? h("td", {}) : h("td", { class: "actions" },
       h("button", { class: "ghost", type: "button", disabled: i === 0, "aria-label": `${i + 1}行目を上へ`, onclick: () => { [S.draft[i - 1], S.draft[i]] = [S.draft[i], S.draft[i - 1]]; drawPolicies(); } }, "上へ"),
@@ -608,13 +825,17 @@ function drawPolicies() {
   dl.replaceChildren(...pol.knownGroups.map((g) => h("option", { value: g })));
   // どの行にもないグループ
   const covered = new Set(S.draft.filter((p) => !p.all).flatMap((p) => p.groups));
-  const rest = pol.knownGroups.filter((g) => !covered.has(g));
-  $("#unmatched").textContent = rest.length ? `どの行にもないグループ（基本ポリシーのモデルになります）: ${rest.join(", ")}` : "Cognito のグループはすべて、どれかの行に入っています。";
+  const rest = pol.knownGroups.filter((g) => !covered.has(g) && !isTag(g));
+  $("#unmatched").textContent = rest.length ? `どの行にもないグループ（既定のモデルになります）: ${rest.join(", ")}` : "Cognito のグループはすべて、どれかの行に入っています。";
+  if (S.groups && S.limits) drawGroups();
   // 保存の状態
   const dirty = isDirty(), invalid = probs.some((x) => x.errs.length);
-  const removed = changes.filter((c) => c.kind === "削除").length;
-  $("#draftState").textContent = !dirty ? "保存済みです" : invalid ? "直す必要がある行があります" : `未保存の変更 ${changes.length} 件${removed ? `（うち行の削除 ${removed}）` : ""}`;
+  const gc = groupChanges().length;
+  $("#draftState").textContent = !dirty ? (pol.pending ? "保存済みです（利用者に届けるには反映が必要です）" : "保存済みです")
+    : invalid ? "直す必要があるところがあります（赤字）"
+      : `未保存の変更があります（${gc ? `${gc} グループのモデル` : "判定の順番"}）。保存するまで、どこにも書き込まれません`;
   $("#draftState").className = dirty ? (invalid ? "err" : "warnText") : "muted";
+  $("#saveBar").classList.toggle("dirty", dirty);
   $("#savePolicies").disabled = !dirty || invalid;
   $("#resetPolicies").disabled = !dirty;
   updateChrome();
@@ -627,14 +848,20 @@ $("#addPolicy").addEventListener("click", () => {
   const ins = $$("#policyRows input.groups"); if (ins.length) ins[ins.length - 1].focus();
 });
 $("#resetPolicies").addEventListener("click", async () => {
-  if (!(await confirmDlg("変更を取り消す", "モデル設定の未保存の変更をすべて取り消して、保存済みの内容に戻します。", "取り消す"))) return;
-  resetDraft(); await renderModels();
+  if (!(await confirmDlg("変更を取り消す", "モデルの未保存の変更をすべて取り消して、保存済みの内容に戻します。", "取り消す"))) return;
+  S.draft = null; S.draftBase = null;
+  await guard(null, async () => { await loadPolicies(); drawPolicies(); });
 });
 $("#savePolicies").addEventListener("click", async (e) => {
+  const gc = groupChanges();
   const changes = draftChanges();
-  const body = h("div", {}, h("p", {}, "次の変更を保存します。利用者に届くのは「反映（デプロイ）」のあとです。"),
-    h("ul", { class: "changes" }, ...changes.map((c) => h("li", {}, h("span", { class: "tag chg" }, c.kind), " ", c.text))));
-  if (!(await confirmDlg("モデル設定を保存", body, "保存"))) return;
+  const body = h("div", {},
+    h("p", {}, "次の内容で保存します。保存しただけでは利用者に届きません。届けるには、このあと「反映（デプロイ）」を実行します。"),
+    gc.length ? h("ul", { class: "changes" }, ...gc.map((c) => h("li", {}, h("span", { class: "strong" }, c.name), `: ${c.before.map(modelLabel).join(", ") || "なし"} → ${c.after.map(modelLabel).join(", ")}`))) : "",
+    h("details", { class: "rule" }, h("summary", {}, "行の変更として見る"),
+      h("ul", { class: "changes" }, ...changes.map((c) => h("li", {}, h("span", { class: "tag chg" }, c.kind), " ", c.text)))));
+  if (!gc.length) body.insertBefore(h("p", { class: "muted" }, "グループごとのモデルは変わりません（2つ以上のグループに入っている人の判定の順番だけが変わります）。"), body.children[1]);
+  if (!(await confirmDlg("モデルを保存", body, "保存"))) return;
   await guard(e.currentTarget, async () => {
     const r = await api("POST", "policies", { etag: S.draftEtag, policies: S.draft.map((p) => ({ src: p.src, groups: p.groups, models: p.models })) });
     showWarn(r);
@@ -855,28 +1082,91 @@ function normDeployed(raw) {
     return { all: Object.keys(m).length === 0, groups: m.groups || [], models: c.availableModels || [] };
   });
 }
-const policyLine = (p) => `${p.all ? "上記以外の全員（基本ポリシー）" : p.groups.join(", ")}: ${p.models.map(modelLabel).join(", ")}`;
+// あるグループ（だけ）に入っている人が使えるモデル。上の行から順に見て、最初に当てはまった行のモデル
+function modelsIn(pols, g) {
+  if (!pols) return null;
+  const hit = pols.find((p) => !p.all && p.groups.includes(g));
+  if (hit) return hit.models;
+  const base = pols[pols.length - 1];
+  return base && base.all ? base.models : [];
+}
+// グループごとに「今、利用者が使えるモデル」（反映済み）と「反映後」（保存済み）を並べる。最後の行はグループに入っていない人
+function deployRows() {
+  const pol = S.policies;
+  const cur = pol.policies;
+  const dep = pol.deployed ? normDeployed(pol.deployed) : null;
+  const names = [...new Set([...pol.knownGroups, ...cur.flatMap((p) => p.groups), ...(dep || []).flatMap((p) => p.groups)])].filter((g) => !isTag(g));
+  const baseOf = (pols) => (pols ? ((pols.find((p) => p.all) || { models: [] }).models) : null);
+  const rows = names.map((g) => ({ group: g, before: modelsIn(dep, g), after: modelsIn(cur, g) }));
+  rows.push({ group: null, before: baseOf(dep), after: baseOf(cur) });
+  const key = (m) => JSON.stringify([...m].sort());
+  for (const r of rows) r.changed = !r.before || key(r.before) !== key(r.after);
+  return rows;
+}
+const policyLine = (p) => `${p.all ? "既定のモデル（上のどれにも当てはまらない人）" : p.groups.join(", ")}: ${p.models.map(modelLabel).join(", ")}`;
+
+const modelsText = (m) => (m && m.length ? m.map(modelLabel).join(", ") : "なし");
 
 function drawApplyDiff() {
   const pol = S.policies;
-  const cur = pol.policies.map((p) => ({ all: p.all, groups: p.groups, models: p.models }));
+  const running = S.apply.state === "running";
+  const dirty = isDirty();
+  const rows = deployRows();
+  const changed = rows.filter((r) => r.changed);
+  const orderOnly = !!pol.deployed && pol.pending && !changed.length;
+  // いちばん上の一文: いま利用者に届いていない変更があるか
+  let head, sub, cls;
+  if (running) { head = "反映を実行中です"; sub = "終わるまで10〜15分かかります。この画面を離れても続きます。"; cls = "run"; }
+  else if (!pol.deployed) { head = "反映の記録がありません"; sub = "この管理画面からまだ一度も反映していないため、利用者に今どのモデルが届いているか分かりません。反映すると、下の「反映後」の内容が届き、記録が残ります。"; cls = "warn"; }
+  else if (pol.pending) { head = orderOnly ? "利用者にまだ届いていない変更があります" : `利用者にまだ届いていない変更が ${changed.length} 件あります`; sub = `保存はしてありますが、反映するまで利用者のモデルは前回の反映（${fmtTime(pol.deployedAt)}）のままです。`; cls = "warn"; }
+  else { head = "保存済みの変更は、すべて利用者に届いています"; sub = `前回の反映: ${fmtTime(pol.deployedAt)}。モデルを変えるときは「グループとモデル」の画面から始めます。`; cls = "ok"; }
+  const hd = $("#applyHead");
+  hd.textContent = head; hd.className = "apply-head " + cls;
+  $("#applySub").textContent = sub;
+  // 手順のどこにいるか（未保存なら 2、保存済みで未反映なら 3、すべて届いていれば全部済み）
+  const now = dirty ? "save" : (running || pol.pending || !pol.deployed) ? "apply" : null;
+  const order = ["edit", "save", "apply"];
+  const at = now ? order.indexOf(now) : order.length;
+  for (const li of $$("#applySteps li")) {
+    const k = order.indexOf(li.dataset.step);
+    li.className = k === at ? "now" : k < at ? "done" : "";
+    li.setAttribute("aria-current", k === at ? "step" : "false");
+  }
   const box = [];
-  if (isDirty()) box.push(h("div", { class: "msg warn" }, "モデルの画面に未保存の変更があります。反映されるのは保存済みの内容だけです。"));
+  if (dirty) box.push(h("div", { class: "msg warn row-msg" },
+    h("span", {}, "「グループとモデル」の画面に、まだ保存していない変更があります。反映されるのは保存済みの内容だけです。"),
+    h("button", { class: "ghost", type: "button", onclick: () => showTab("groups") }, "保存しに行く")));
+  // グループごとの比較
+  const nameCell = (r) => h("td", { class: "strong" }, r.group === null ? "既定のモデル" : groupLabel(r.group), r.group === null ? h("div", { class: "muted small" }, "グループに入っていない人など") : "");
+  const table = (list, compare) => h("div", { class: "scroll" }, h("table", { class: "list compact difftable" },
+    h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "グループ"),
+      compare ? [h("th", { scope: "col" }, "今、利用者が使えるモデル"), h("th", { scope: "col" }, "反映後")] : h("th", { scope: "col" }, "利用者が使えるモデル"))),
+    h("tbody", {}, ...list.map((r) => h("tr", { class: compare && r.changed ? "changed" : "" }, nameCell(r),
+      compare ? [h("td", { class: r.before ? "" : "muted" }, r.before ? modelsText(r.before) : "記録なし"), h("td", {}, modelsText(r.after), r.changed && r.before ? h("span", { class: "tag chg" }, "変わる") : "")]
+        : h("td", {}, modelsText(r.after)))))));
   if (!pol.deployed) {
-    box.push(h("p", {}, "この管理画面から反映した記録がありません。次の内容で反映します。"));
-    box.push(h("ol", { class: "policies" }, ...cur.map((p) => h("li", {}, policyLine(p)))));
-  } else {
-    const dep = normDeployed(pol.deployed);
-    const same = JSON.stringify(dep) === JSON.stringify(cur);
-    if (same) box.push(h("p", { class: "ok" }, `保存済みの内容はすべて反映済みです（${fmtTime(pol.deployedAt)}）。`));
-    else {
-      box.push(h("p", {}, `前回の反映（${fmtTime(pol.deployedAt)}）から、次のように変わります。`));
-      box.push(h("div", { class: "diff" },
-        h("div", {}, h("h3", {}, "今の利用者の設定"), h("ol", { class: "policies" }, ...dep.map((p) => h("li", {}, policyLine(p))))),
-        h("div", {}, h("h3", {}, "反映後"), h("ol", { class: "policies" }, ...cur.map((p, i) => h("li", { class: JSON.stringify(dep[i]) === JSON.stringify(p) ? "" : "chg" }, policyLine(p)))))));
+    box.push(h("h3", {}, "反映後に利用者が使えるモデル"), table(rows, true));
+  } else if (pol.pending) {
+    if (changed.length) {
+      box.push(h("h3", {}, "反映すると変わるもの"), table(changed, true));
+      const same = rows.filter((r) => !r.changed);
+      if (same.length) box.push(h("details", { class: "rule" }, h("summary", {}, `変わらないグループ（${same.length}）`), table(same, false)));
+    } else {
+      box.push(h("p", {}, "グループごとのモデルは変わりません。2つ以上のグループに入っている人の判定の順番が変わります。"));
     }
+    const dep = normDeployed(pol.deployed), cur = pol.policies.map((p) => ({ all: p.all, groups: p.groups, models: p.models }));
+    box.push(h("details", { class: "rule", open: orderOnly }, h("summary", {}, "判定の順番で比べる"),
+      h("div", { class: "diff" },
+        h("div", {}, h("h3", {}, "今の利用者の設定"), h("ol", { class: "policies" }, ...dep.map((p) => h("li", {}, policyLine(p))))),
+        h("div", {}, h("h3", {}, "反映後"), h("ol", { class: "policies" }, ...cur.map((p, i) => h("li", { class: JSON.stringify(dep[i]) === JSON.stringify(p) ? "" : "chg" }, policyLine(p))))))));
+  } else {
+    box.push(h("details", { class: "rule" }, h("summary", {}, "今、利用者が使えるモデルを見る"), table(rows, false)));
   }
   $("#applyDiff").replaceChildren(...box);
+  const btn = $("#applyBtn");
+  const needed = pol.pending || !pol.deployed;
+  btn.textContent = needed ? "反映する" : "もう一度反映する";
+  btn.className = needed ? "" : "ghost";
 }
 
 let applyNext = 0, applyTimer = null;
@@ -906,11 +1196,13 @@ async function pollApply() {
   $("#applyState").textContent = { idle: "", running: "実行中です。10〜15分かかります…", ok: "", ng: "" }[r.state];
   $("#applyBtn").disabled = r.state === "running";
   const res = $("#applyResult");
-  if (r.state === "ok") res.replaceChildren(h("div", { class: "msg ok" }, `反映が終わりました（${fmtTime(r.finished)}）。利用者には、次のトークン更新（最大1時間）で新しいモデル設定が届きます。`));
+  // 前回の反映のあとに保存した変更があるときは、前回の「終わりました」は出さない（見出しが最新の状態を示す）
+  if (r.state === "ok" && !(S.policies && S.policies.pending)) res.replaceChildren(h("div", { class: "msg ok" }, `反映が終わりました（${fmtTime(r.finished)}）。利用者には、次のトークン更新（最大1時間）で新しいモデル設定が届きます。`));
   else if (r.state === "ng") res.replaceChildren(h("div", { class: "msg err" }, "反映に失敗しました。利用者の設定は前のままです。下の実行ログの NG の行を見て直し、もう一度反映します。"));
-  else if (r.state === "running") res.replaceChildren(h("div", { class: "msg run" }, `反映を実行中です（${fmtTime(r.started)} に開始）。この画面を離れても続きます。`));
+  else if (r.state === "running") res.replaceChildren(h("div", { class: "msg run" }, `${fmtTime(r.started)} に開始しました。`));
   else res.replaceChildren();
   if (was === "running" && r.state !== "running") { await loadPolicies(); if (S.tab === "apply") drawApplyDiff(); }
+  else if (was !== r.state && S.tab === "apply" && S.policies) drawApplyDiff();
   updateChrome();
   if (r.state === "running") applyTimer = setTimeout(() => pollApply().catch(() => {}), 2500);
 }
@@ -933,9 +1225,11 @@ $("#applyBtn").addEventListener("click", async (e) => {
       h("ul", {}, ...t.problems.map((x) => h("li", { class: "err" }, x))), target), "閉じる", { notice: true });
     return;
   }
+  const changed = pol.deployed ? deployRows().filter((r) => r.changed) : [];
   const body = h("div", {}, target,
-    h("p", {}, "次のモデル設定を、このゲートウェイの利用者全員に反映します。deploy.sh に10〜15分かかります。反映が終わるまで、モデル設定は保存できません。"),
-    h("ol", { class: "policies" }, ...pol.policies.map((p) => h("li", {}, policyLine(p)))));
+    h("p", {}, "保存済みのモデル設定を、このゲートウェイの利用者全員に届けます。deploy.sh に10〜15分かかり、終わると各利用者の次のトークン更新（最大1時間）で効きます。反映が終わるまで、モデルは保存できません。"),
+    changed.length ? h("ul", { class: "changes" }, ...changed.map((r) => h("li", {}, h("span", { class: "strong" }, r.group === null ? "既定のモデル" : r.group), `: ${modelsText(r.before)} → ${modelsText(r.after)}`)))
+      : h("ol", { class: "policies" }, ...pol.policies.map((p) => h("li", {}, policyLine(p)))));
   if (!(await confirmDlg("反映する", body, "反映する"))) return;
   await guard(btn, async () => {
     // 確認画面で見たテンプレート（etag）と反映先をそのまま送る。サーバーで違っていれば始めない
@@ -957,5 +1251,5 @@ api("GET", "status").then((s) => {
 }).catch((e) => showError(e.message));
 // 反映の実行状態はどの画面にいても追う
 pollApply().catch(() => {});
-const first = location.hash.slice(1);
-showTab(TABS.includes(first) ? first : "users");
+const first = location.hash.slice(1) === "models" ? "groups" : location.hash.slice(1);
+showTab(TABS.includes(first) ? first : "home");

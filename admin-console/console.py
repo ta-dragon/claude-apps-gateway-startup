@@ -313,10 +313,15 @@ def effective_for(subs):
     return rows
 
 
-def cost_report(start, end, group_by):
+def cost_report(start, end, group_by=None, bucket=None):
+    """利用額の集計。group_by を省くと全体の合計、bucket="1d" で日ごとに分ける（ゲートウェイは日単位でだけ記録する）。"""
     out, page = [], None
     for _ in range(50):
-        q = {"starting_at": start, "ending_at": end, "group_by[]": [group_by], "limit": 1000}
+        q = {"starting_at": start, "ending_at": end, "limit": 1000}
+        if group_by:
+            q["group_by[]"] = [group_by]
+        if bucket:
+            q["time_bucket_width"] = bucket
         if page:
             q["page"] = page
         r = gw("GET", "/v1/organizations/analytics/cost", q, timeout=60)
@@ -931,6 +936,64 @@ def group_usage():
     return usage
 
 
+def api_dashboard():
+    """ホーム（ダッシュボード）の数字をまとめて返す。今日・今週・今月の合計は、日ごとの利用額から出す。"""
+    users, groups = users_with_groups()
+    tags = list_tags()
+    subs = [u["sub"] for u in users if u["sub"]]
+    eff = effective_for(subs) if subs else []
+    by_sub = {u["sub"]: u for u in users if u["sub"]}
+    # 日ごとの利用額: 今月1日と30日前の早いほうから今日まで（最大31日）。今日・今週・今月の合計もここから出す
+    ps = period_starts()
+    today = dt.date.fromisoformat(ps["daily"][0][:10])
+    first = min(today.replace(day=1), today - dt.timedelta(days=29))
+    rows, refreshed = cost_report(f"{first}T00:00:00Z", ps["daily"][1], bucket="1d")
+    per_day = {}
+    for r in rows:
+        d = (r.get("starting_at") or "")[:10]
+        per_day[d] = per_day.get(d, 0) + float(r["cost"]["amount"])
+    days = [first + dt.timedelta(days=i) for i in range((today - first).days + 1)]
+    daily = [{"date": str(d), "cents": per_day.get(str(d), 0)} for d in days]
+    totals = {per: sum(x["cents"] for x in daily if ps[per][0][:10] <= x["date"] < ps[per][1][:10]) for per in PERIODS}
+    # 今月の利用者ごと（削除済みの人も含む）
+    month_rows, _ = cost_report(ps["monthly"][0], ps["monthly"][1], "actor")
+    top = []
+    for r in month_rows:
+        a = (r.get("group") or {}).get("actor") or {}
+        c = float(r["cost"]["amount"])
+        if c > 0:
+            top.append({"email": a.get("email_address") or a.get("user_id"), "name": a.get("name"), "cents": c,
+                        "deleted": bool(a.get("deleted"))})
+    top.sort(key=lambda x: -x["cents"])
+    # 上限の 80% 以上を使っている人
+    near = []
+    for r in eff:
+        u = by_sub.get((r.get("scope") or {}).get("user_id"))
+        amt, spend = r.get("amount"), float(r.get("period_to_date_spend") or 0)
+        if u and amt not in (None, "") and float(amt) > 0 and spend / float(amt) >= 0.8:
+            near.append({"email": u["email"] or u["username"], "sub": u["sub"], "period": r.get("period"), "spend": spend,
+                         "limit": amt, "pct": round(spend * 100 / float(amt)), "source": r.get("source")})
+    near.sort(key=lambda x: -x["pct"])
+    usage = group_usage()
+    for g in groups:
+        g["members"] = sum(1 for u in users if g["name"] in u["groups"])
+        g["usage"] = usage.get(g["name"], {})
+    for t in tags:
+        t["usage"] = usage.get(t["name"], {})
+        t["members"] = sum(1 for u in users if t["name"] in u["tags"])
+    org = {l.get("period"): l.get("amount") for l in all_limits() if (l.get("scope") or {}).get("type") == "organization"}
+    return {
+        "totals": totals, "daily": daily, "refreshed": refreshed, "orgLimits": org,
+        "users": {"total": len(users), "enabled": sum(1 for u in users if u["enabled"] and u["status"] != "FORCE_CHANGE_PASSWORD"),
+                  "invited": sum(1 for u in users if u["enabled"] and u["status"] == "FORCE_CHANGE_PASSWORD"),
+                  "disabled": sum(1 for u in users if not u["enabled"]),
+                  "noGroup": sum(1 for u in users if not u["groups"]),
+                  "activeMonth": len(top)},
+        "topUsers": top[:8], "nearLimit": near,
+        "groups": groups, "ungrouped": usage.get("", {}), "tags": tags,
+    }
+
+
 def api_groups():
     users, groups = users_with_groups()
     for g in groups:
@@ -1518,6 +1581,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET":
             if seg == ["status"]:
                 return api_status()
+            if seg == ["dashboard"]:
+                return api_dashboard()
             if seg == ["users"]:
                 return api_overview()
             if seg == ["groups"]:
