@@ -1232,7 +1232,7 @@ def api_create_user(b):
             for e in set_user_tag(email, email, tag, tags, []):
                 warn.append(f"ユーザーは作成しましたが、所属の設定に失敗しました。「変更」でやり直してください（{e}）")
     if not groups:
-        warn.append("グループなしで作成しました。基本ポリシー（全員向け）のモデルと上限が適用されます")
+        warn.append("グループなしで作成しました。既定のモデルと全社の上限になります")
     return {"ok": True, "warn": warn}
 
 
@@ -1332,17 +1332,17 @@ def api_create_group(b):
         cognito(*args)
         audit("group.create", name, True)
         if models and any(name in p["groups"] for p in st["policies"]):
-            warn.append(f"{name} のモデル設定はテンプレートにすでにあるため、追加しませんでした。変えるときはモデルの画面を使います")
+            warn.append(f"{name} のモデル設定はテンプレートにすでにあるため、追加しませんでした。変えるときは「グループとモデル」の画面を使ってください")
         elif models:
             edits = [{"src": p["src"], "groups": p["groups"], "models": p["models"]} for p in st["policies"]]
             edits.insert(len(edits) - 1, {"src": None, "groups": [name], "models": models})
             try:
                 warn += write_policies(st["etag"], edits, f"group {name} created")
-                warn.append("モデル設定をテンプレートに追加しました。「反映」を実行するまで、このグループには基本ポリシーが適用されます")
+                warn.append("モデル設定をテンプレートに追加しました。「反映（デプロイ）」を実行するまで、このグループの人は既定のモデルを使います")
             except Fail as e:
-                warn.append(f"グループは作成しましたが、モデル設定の追加に失敗しました。モデルの画面で追加してください（{e}）")
+                warn.append(f"グループは作成しましたが、モデル設定の追加に失敗しました。「グループとモデル」の画面で追加してください（{e}）")
         else:
-            warn.append("このグループ用のモデル設定がないため、基本ポリシー（全員向け）のモデルが適用されます")
+            warn.append("このグループ用のモデル設定がないため、既定のモデルを使います")
     return {"ok": True, "warn": warn}
 
 
@@ -1357,7 +1357,7 @@ def api_delete_group(name):
         st = template_state()
         refs = [i + 1 for i, p in enumerate(st["policies"]) if name in p["groups"]]
         if refs:
-            raise Fail(f"{name} はモデル設定（{', '.join(map(str, refs))}番目のポリシー）で使われています。先にモデルの画面で外して反映してください")
+            raise Fail(f"{name} はモデル設定（{', '.join(map(str, refs))}番目のポリシー）で使われています。先に「グループとモデル」の画面で外して、反映（デプロイ）してください")
         if name in st["adminGroups"]:
             raise Fail(f"{name} は gateway.yaml.template の admin.admin_groups で使われているため削除できません")
         # 保存済みのテンプレートから外しても、反映するまでは稼働中のゲートウェイに古い設定が残る。
@@ -1366,7 +1366,7 @@ def api_delete_group(name):
             live = [i + 1 for i, p in enumerate(st["deployed"]) if name in policy_groups(p)]
             if live:
                 raise Fail(f"{name} は反映済みのモデル設定（{', '.join(map(str, live))}番目のポリシー）でまだ使われています。"
-                           "モデルの画面で外したあと「反映」を実行してから削除してください")
+                           "「グループとモデル」の画面で外したあと「反映（デプロイ）」を実行してから削除してください")
         else:
             warn.append("この管理画面から反映した記録がないため、稼働中のゲートウェイの設定にこのグループが残っていないかは確かめていません")
         cognito("delete-group", "--group-name", name)

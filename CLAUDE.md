@@ -16,7 +16,7 @@ claude-apps-gateway（anthropic-on-aws の Claude 用ゲートウェイ）を AW
 | `admin-console/` | 作業用 PC（WSL）で動かす、ローカル専用の管理画面。使い方は `admin-console/README.md` |
 | `.impeccable/config.json` | impeccable スキルのデザイン検査の設定 |
 
-次のファイル・フォルダはコミットしません: `aws-icons/`、`test2.sh`、`admin-console/data/`（利用者のメールアドレスが入る）、`.impeccable/critique/`、`admin-console/tests/.bin/`（ゲートウェイの実行ファイル）。
+次のファイル・フォルダはコミットしません: `aws-icons/`、`test2.sh`、`admin-console/data/`（利用者のメールアドレスが入る）、`.impeccable/critique/`、`admin-console/tests/.bin/`（ゲートウェイの実行ファイル）、`admin-console/tests/e2e/node_modules/`・`test-results/`・`playwright-report/`。
 
 ## 管理画面（admin-console）
 
@@ -66,7 +66,12 @@ Windows には `python3` がありません（Microsoft Store の案内が出る
 
 1. `node --check admin-console/static/app.js` と `python -m py_compile admin-console/console.py` が通る。
 2. `bash runall.sh` で全テストが通る。`console.py` が返すメッセージを変えたときも流す（`t7.sh` などがメッセージの文言を見ている）。
-3. `bash dev-up.sh` でテスト環境を起動し、変えた画面をブラウザで開いて確かめる。
+3. Windows の PowerShell で、`admin-console/tests/e2e` の E2E テスト（`npx playwright test`）が通る。画面の文言・動きを変えたときは必ず流し、新しい画面や操作を足したら `specs/` にテストも足す。E2E はブラウザ（Edge）で画面を操作し、通知や確認ダイアログの文言も見ている。
+4. `bash dev-up.sh` でテスト環境を起動し、変えた画面をブラウザで開いて確かめる。
+
+E2E を書くときの注意:
+- 保存などの操作のあとは、完了の通知（`ui.expectToast`）を待ってから次の画面へ移る。待たないと、保存が終わる前に次の画面が読み込まれる。
+- サーバーが `warn` を返すと、成功の通知はその注意で上書きされる。通知を確かめるときは、最後に出る文言を見る。
 
 ## 構築手順書
 

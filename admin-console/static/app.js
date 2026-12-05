@@ -209,7 +209,16 @@ function showTab(name) {
   }
   for (const s of $$(".tab")) s.hidden = s.id !== "tab-" + name;
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
-  RENDER[name]().catch((e) => showError(e.message));
+  render(name);
+}
+
+// 画面を描く。失敗したらエラーを出し、「読み込み中…」のままの行を残さない
+function render(name) {
+  return RENDER[name]().catch((e) => {
+    showError(e.message);
+    for (const td of $$(`#tab-${name} td.muted`)) if (td.textContent === "読み込み中…") td.textContent = "読み込めませんでした。上のエラーを確かめてから、再読み込みしてください。";
+    if (name === "home") $("#homeInfo").textContent = "読み込めませんでした";
+  });
 }
 
 const RENDER = {
@@ -1195,13 +1204,16 @@ async function pollApply() {
   $("#logPath").textContent = r.logfile ? `（${r.logfile}）` : "";
   $("#applyState").textContent = { idle: "", running: "実行中です。10〜15分かかります…", ok: "", ng: "" }[r.state];
   $("#applyBtn").disabled = r.state === "running";
+  // 反映が終わったときは、先に設定を読み直す（未反映の変更が残っているかで、下の案内を決めるため）
+  const finished = was === "running" && r.state !== "running";
+  if (finished) await loadPolicies().catch(() => {});
   const res = $("#applyResult");
   // 前回の反映のあとに保存した変更があるときは、前回の「終わりました」は出さない（見出しが最新の状態を示す）
   if (r.state === "ok" && !(S.policies && S.policies.pending)) res.replaceChildren(h("div", { class: "msg ok" }, `反映が終わりました（${fmtTime(r.finished)}）。利用者には、次のトークン更新（最大1時間）で新しいモデル設定が届きます。`));
   else if (r.state === "ng") res.replaceChildren(h("div", { class: "msg err" }, "反映に失敗しました。利用者の設定は前のままです。下の実行ログの NG の行を見て直してから、もう一度反映してください。"));
   else if (r.state === "running") res.replaceChildren(h("div", { class: "msg run" }, `${fmtTime(r.started)} に開始しました。`));
   else res.replaceChildren();
-  if (was === "running" && r.state !== "running") { await loadPolicies(); if (S.tab === "apply") drawApplyDiff(); }
+  if (finished) { if (S.tab === "apply") drawApplyDiff(); }
   else if (was !== r.state && S.tab === "apply" && S.policies) drawApplyDiff();
   updateChrome();
   if (r.state === "running") applyTimer = setTimeout(() => pollApply().catch(() => {}), 2500);
@@ -1242,7 +1254,7 @@ $("#applyBtn").addEventListener("click", async (e) => {
 
 // ---------------------------------------------------------------- 起動
 for (const b of $$("#tabs [role=tab]")) b.addEventListener("click", () => showTab(b.dataset.tab));
-for (const b of $$("[data-reload]")) b.addEventListener("click", () => RENDER[b.dataset.reload]().catch((e) => showError(e.message)));
+for (const b of $$("[data-reload]")) b.addEventListener("click", () => { clearError(); render(b.dataset.reload); });
 api("GET", "status").then((s) => {
   S.status = s;
   $("#envGw").textContent = (s.gw || "").replace(/^https?:\/\//, "");

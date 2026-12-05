@@ -41,6 +41,45 @@ bash runall.sh
 
 1つだけ流すときは `bash run1.sh t3.sh` のようにします（`.py` のテストは `python3 t9.py` で直接流せます）。
 
+## E2E テスト（ブラウザで画面を操作する）
+
+`e2e/` には、ブラウザで管理画面を実際に操作して確かめるテストがあります（Playwright）。上のテストと同じテスト環境を使い、画面ごとにテスト環境を作り直しながら流します。
+
+Windows の PowerShell で流します。ブラウザは Windows の Edge を使い、テスト環境は WSL の bash で起動します。
+
+準備（PC ごとに1回。上の「準備」も済ませておく）:
+
+```powershell
+cd admin-console\tests\e2e
+npm ci
+```
+
+Node.js 20 以上が必要です。
+
+実行:
+
+```powershell
+npx playwright test
+```
+
+1つの画面だけ流すときは `npx playwright test specs/03-groups.spec.js`、画面の動きを見ながら流すときは `npx playwright test --headed` とします。失敗すると、そのときの画面写真と操作の記録（trace）が `test-results/` に残ります。`npx playwright show-report` で結果を一覧できます。
+
+| ファイル | 確かめること |
+| --- | --- |
+| `specs/01-auth-home.spec.js` | トークンなし・違うトークンでは開けない、画面以外からの書き込みを断る、ホームの金額・よく使った人・確認が必要なこと・グラフ（キーボード操作を含む）、タブの矢印キー操作 |
+| `specs/02-users.spec.js` | ユーザーの一覧・絞り込み・並べ替え・追加（入力の確かめ、重複、管理者グループの確認）・グループの変更（失敗したら元のまま）・無効化と有効化・削除（メールアドレスの入力）・上限ボタン |
+| `specs/03-groups.spec.js` | モデルのチェックと未保存の印・共通の行の分け方と戻し方・全部外したときの赤字・保存（テンプレートに書くこと）・取り消し・既定に戻す・既定のモデル・グループの追加と削除・判定の順番の表・編集中にテンプレートが変わったとき |
+| `specs/04-tags.spec.js` | 部署の入れ子の追加・入力の確かめ・所属の設定（上の部署にも入る）・目安額の使用率の色とホームの印・編集・削除・削除した ID の再利用の禁止 |
+| `specs/05-report.spec.js` | ユーザー・グループ・部署ごとの集計、期間の選び方と入力の確かめ、CSV の名前と中身 |
+| `specs/06-limits.spec.js` | 全社・グループ・ユーザーの上限、上書き、上限なし、上限到達のホームの印、削除後に次の順位の上限が効くこと、ユーザー削除で上限も消えること |
+| `specs/07-apply.spec.js` | 反映の記録がないとき、反映の流れ（実行中の表示・ログ・完了）、実行中の保存の禁止、読み込み直しても続きを追えること、未反映の差分、判定の順番だけの変更、失敗とやり直し、反映済みのグループの削除、反映先の食い違い |
+| `specs/08-failures.spec.js` | Cognito の操作が失敗したとき、ゲートウェイが止まっているとき |
+| `lib/env.js` | テスト環境の操作（作り直し・模擬 aws の失敗・模擬 deploy.sh の結果・ゲートウェイの記録への SQL） |
+| `lib/ui.js` | 画面の操作（タブ・確認ダイアログ・通知） |
+| `fresh.sh`・`sql.sh`・`stop-gateway.sh` | WSL で動かす補助（環境の作り直し、SQL、ゲートウェイの停止） |
+
+WSL の中で流すこともできます。その場合は WSL に Node.js を入れ、`npx playwright install --with-deps chromium` で Playwright の Chromium を入れてから、同じく `npx playwright test` を実行します。
+
 ## 画面を触って確かめる
 
 ```bash

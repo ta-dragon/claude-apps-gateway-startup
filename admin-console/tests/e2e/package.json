@@ -1,0 +1,12 @@
+{
+  "name": "admin-console-e2e",
+  "private": true,
+  "description": "管理画面をブラウザで操作する E2E テスト",
+  "scripts": {
+    "test": "playwright test",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}
