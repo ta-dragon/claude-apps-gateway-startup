@@ -109,7 +109,7 @@ aws sts get-caller-identity --query Account --output text</code></pre>
 yamada@example.co.jp,claude-power
 suzuki@example.co.jp,claude-standard
 sato@example.co.jp,claude-standard</code></pre>
-<ul><li><p>1行目は見出しです。スクリプトは2行目から読みます。あとから利用者を追加するときも、「見出し＋追加する人の行」の形にします。</p></li><li><p>グループ名は手順1-4と同じもの（<code>claude-standard</code>、<code>claude-power</code>、<code>claude-admins</code>）を書きます。1人1行、1グループです。</p></li><li><p>Excel で編集した場合は「CSV UTF-8」で保存します。改行コードの違いはスクリプト側で吸収します。</p></li></ul>
+<ul><li><p>1行目は見出しです。スクリプトは2行目から読みます。あとから利用者を追加するときも、「見出し＋追加する人の行」の形にします。あとから使い始める人は、この一覧に入れなくても構いません。構築が終わったあとは、管理画面（admin-console）の「ユーザー」画面から Cognito に追加できます（「運用」章の「管理画面（admin-console）で操作する」）。ただし、VPN 証明書は管理画面では作れません。管理画面で追加した人の証明書は、「見出し＋その人の行」の CSV で手順3-6-6のスクリプトを実行して作ります。</p></li><li><p>グループ名は手順1-4と同じもの（<code>claude-standard</code>、<code>claude-power</code>、<code>claude-admins</code>）を書きます。1人1行、1グループです。</p></li><li><p>Excel で編集した場合は「CSV UTF-8」で保存します。改行コードの違いはスクリプト側で吸収します。</p></li></ul>
 <h2 id="手順1-cognito-ユーザープールを作る">手順1 Cognito ユーザープールを作る</h2>
 <p>この手順で、ゲートウェイがサインインに使う「発行者 URL」「クライアント ID」「クライアントシークレット」の3つを用意します。所要時間は約20分です。以下、ゲートウェイのホスト名を <code>claude-gateway.ai.example.co.jp</code> として説明します。</p>
 <h3 id="1-1-ユーザープールとアプリケーションクライアントを作る">1-1. ユーザープールとアプリケーションクライアントを作る</h3>
