@@ -4,12 +4,12 @@ T="$(cd "$(dirname "$0")" && pwd)"; cd "$T"
 B=http://127.0.0.1:18765; J=/tmp/ctest-cookies7
 pass=0; failn=0
 ok() { if [ "$1" = "$2" ]; then pass=$((pass+1)); echo "PASS $3"; else failn=$((failn+1)); echo "FAIL $3 (want $2 got $1)"; fi; }
-login() { rm -f $J; URL=$(grep -o 'http://127.0.0.1:18765/?t=[A-Za-z0-9_-]*' console.out); curl -s -c $J -o /dev/null "$URL"; }
+login() { bash login.sh $J >/dev/null; }
 A() { local m=$1 p=$2; shift 2; curl -s -o /tmp/ct7.body -w '%{http_code}' -b $J -X "$m" -H 'X-Console: 1' -H 'Content-Type: application/json' "$B/api/$p" "$@"; }
 jqb() { python3 -c "import json,sys; d=json.load(open('/tmp/ct7.body')); print(eval(sys.argv[1]))" "$1"; }
 has() { grep -q "$1" /tmp/ct7.body && echo 1 || echo 0; }
 groups_of() { python3 -c "import json,sys; st=json.load(open('mock-state.json')); print(','.join(sorted(st['users'][sys.argv[1]]['groups'])))" "$1"; }
-target() { A GET apply/target >/dev/null; jqb 'json.dumps({k:d[k] for k in ("dir","account","hostname","pool","region")})'; }
+target() { A GET apply/target >/dev/null; jqb 'json.dumps({k:d[k] for k in ("account","hostname","pool","region","project")})'; }
 etag() { A GET policies >/dev/null; jqb 'd["etag"]'; }
 AP() { local et=$(etag) tg=$(target); A POST apply -d "{\"etag\":\"$et\",\"target\":$tg}"; }
 wait_done() { for i in $(seq 1 90); do A GET apply >/dev/null; s=$(jqb 'd["state"]'); [ "$s" != running ] && echo "$s" && return; sleep 1; done; echo timeout; }
@@ -39,28 +39,35 @@ ok "$(wait_done)" ok "反映が成功"
 python3 - <<'P' && ok 1 1 "deploy.sh の入力と反映済みの記録が同じ" || ok 0 1 "deploy.sh の入力と反映済みの記録が同じ"
 import json, yaml
 dep = yaml.safe_load(open("/tmp/fake-gw.yaml"))["managed"]["policies"]
-rec = json.load(open("data/state.json"))["deployed_policies"]
+rec = json.load(open("s3/claude-gateway-console-test/state.json"))["deployed_policies"]
 assert dep == rec, (dep, rec)
 assert rec[1]["code"]["availableModels"] == ["claude-opus-5-5"], rec[1]
 P
 
-echo "== 反映: 画面の接続先と反映先"
+echo "== 反映: 画面の接続先と反映先（CodeBuild の .env）"
+A GET apply/target >/dev/null; ok "$(jqb 'd["problems"]')" "[]" "反映先に問題なし"
+ok "$(jqb 'd["project"]')" claude-gateway-console-apply "反映に使う CodeBuild"
 cp gw/.env gw/.env.bak; sed -i 's/^GATEWAY_HOSTNAME=.*/GATEWAY_HOSTNAME=prod-gateway.example.co.jp/' gw/.env
-A GET apply/target >/dev/null; ok "$(jqb 'len(d["problems"])')" 1 "ホスト名の食い違いを検出"
-ok "$(AP)" 409 "食い違いがあれば反映しない"
-ok "$(has 'GATEWAY_HOSTNAME')" 1 "食い違いの説明"
+ok "$(AP)" 200 "反映開始"; ok "$(wait_done)" ng "ホスト名が食い違えば NG"
+ok "$(log_has 'GATEWAY_HOSTNAME')" 1 "食い違いの説明"
+ok "$(log_has 'Claude Gateway Deploy')" 0 "deploy.sh を実行しない"
+grep -q "prod-gateway" <(A GET 'apply?since=0' >/dev/null; cat /tmp/ct7.body) && ok 1 1 "比べた値を示す" || ok 0 1 "比べた値を示す"
 mv gw/.env.bak gw/.env
 sed -i 's#^OIDC_ISSUER=.*#OIDC_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Prod#' gw/.env
-A GET apply/target >/dev/null; ok "$(jqb 'len(d["problems"])')" 2 "プールとリージョンの食い違いを検出"
+ok "$(AP)" 200 "反映開始"; ok "$(wait_done)" ng "プールとリージョンが食い違えば NG"
+ok "$(log_has 'ユーザープール（OIDC_ISSUER）')" 1 "プールの食い違いの説明"
+ok "$(log_has 'リージョン（OIDC_ISSUER）')" 1 "リージョンの食い違いの説明"
 sed -i 's#^OIDC_ISSUER=.*#OIDC_ISSUER=https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_TestPool1#' gw/.env
-A GET apply/target >/dev/null; ok "$(jqb 'd["problems"]')" "[]" "元に戻すと食い違いなし"
+A GET policies >/dev/null; ok "$(jqb 'd["pending"]')" False "失敗しても、前に反映した記録のまま"
 
 echo "== 反映: 管理画面を再起動しても二重に反映しない"
 echo 4 > gw/fake-sleep
 ok "$(AP)" 200 "反映開始"
 for i in $(seq 1 20); do [ "$(log_has 'Step 1/5')" = 1 ] && break; sleep 0.5; done
-bash restart-console.sh >/dev/null; login
-pgrep -f "scripts/deploy.sh" >/dev/null && ok 1 1 "管理画面を止めても deploy.sh は続く" || ok 0 1 "管理画面を止めても deploy.sh は続く"
+bash restart-console.sh >/dev/null
+ok "$(curl -s -o /dev/null -w '%{http_code}' -b $J $B/api/status)" 401 "再起動するとログインし直す"
+login
+pgrep -f "scripts/deploy.sh" >/dev/null && ok 1 1 "管理画面を止めても deploy.sh（CodeBuild）は続く" || ok 0 1 "管理画面を止めても deploy.sh（CodeBuild）は続く"
 A GET apply >/dev/null; ok "$(jqb 'd["state"]')" running "再起動後も実行中と分かる"
 ok "$(AP)" 409 "再起動後も二重に反映しない"
 ok "$(save_models claude-haiku-5-5)" 409 "再起動後も反映中は保存できない"
@@ -68,14 +75,15 @@ ok "$(wait_done)" ok "前の管理画面の反映の結果を記録"
 A GET policies >/dev/null; ok "$(jqb 'd["pending"]')" False "反映済みになる"
 ok "$(log_has 'OK: 反映が終わりました')" 1 "結果をログに書く"
 
-echo "== 反映: 途中で deploy.sh ごと止まった"
+echo "== 反映: 管理画面が止まっている間に、deploy.sh が失敗した"
 echo 5 > gw/fake-sleep
 ok "$(AP)" 200 "反映開始"
 for i in $(seq 1 20); do [ "$(log_has 'Step 1/5')" = 1 ] && break; sleep 0.5; done
 pkill -f "admin-console/console.py"; pkill -f "scripts/deploy.sh"; sleep 1
 bash restart-console.sh >/dev/null; login
-A GET apply >/dev/null; ok "$(jqb 'd["state"]')" ng "結果が分からなければ NG"
-ok "$(log_has '終了コードが分かりません')" 1 "理由をログに書く"
+A GET apply >/dev/null; ok "$(jqb 'd["state"]')" ng "再起動後に失敗と分かる"
+ok "$(log_has '反映が失敗で終わりました')" 1 "理由をログに書く"
+ok "$(log_has 'deploy.sh が終了コード')" 1 "CodeBuild のログも読める"
 echo 1 > gw/fake-sleep
 ok "$(AP)" 200 "そのあと反映できる"
 ok "$(wait_done)" ok "反映が成功"

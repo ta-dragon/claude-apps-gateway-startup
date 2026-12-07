@@ -34,6 +34,16 @@ header.env { display: flex; align-items: center; gap: 12px 28px; flex-wrap: wrap
 .chip.run { background: var(--accent-soft); color: var(--accent); border-color: #b9c9f0; }
 header .chip:hover:not(:disabled) { filter: brightness(.97); background: var(--warn-bg); border-color: var(--warn-line); }
 header .chip.run:hover:not(:disabled) { background: var(--accent-soft); border-color: #b9c9f0; }
+.who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.whoami { color: var(--band-muted); font-size: 13px; overflow-wrap: anywhere; }
+button.bandbtn { background: transparent; color: var(--band-ink); border-color: #4a5466; padding: 4px 12px; font-size: 13px; }
+button.bandbtn:hover:not(:disabled) { background: #2c3444; border-color: var(--band-muted); }
+button.bandbtn:focus-visible { outline-color: var(--band-ink); }
+/* ログインできないとき・ログアウトしたときの案内 */
+body.plain { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.plainbox { max-width: 36rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 24px 28px; }
+.plainbox h1 { margin-bottom: 12px; }
+.plainbox a { color: var(--accent); }
 
 /* ---- タブ ---- */
 nav { display: flex; gap: 2px; padding: 0 24px; scrollbar-width: thin; background: var(--panel); border-bottom: 1px solid var(--line); overflow-x: auto; }

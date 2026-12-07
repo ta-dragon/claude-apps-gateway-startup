@@ -99,7 +99,7 @@ test("保存: 確認画面にグループごとの変化を出し、テンプレ
   await expect(page.locator("#draftState")).toHaveText("保存済みです（利用者に届けるには反映が必要です）");
   const std = savedPolicies().find((p) => p.groups.includes("claude-standard"));
   expect(std.models).toEqual([OPUS, SONNET, HAIKU]);
-  expect(fs.readdirSync(env.file("data", "backups")).length).toBeGreaterThan(0);
+  expect(env.templateVersions()).toBeGreaterThan(1);  // 書き換える前の版は S3 に残る
 });
 
 test("既定に戻す: そのグループの設定を外し、既定のモデルにする", async ({ page }) => {
@@ -216,7 +216,7 @@ test("判定の順番: 行の追加・入力の確かめ・並べ替え・外す
 
 test("編集中にテンプレートがほかで変わったら、保存は失敗する", async ({ page }) => {
   await box(page, "claude-dev", SONNET).check();
-  fs.appendFileSync(env.file("gw", "gateway.yaml.template"), "# ほかで変更\n");
+  fs.appendFileSync(env.s3File("gateway.yaml.template"), "# ほかで変更\n");
   await page.locator("#savePolicies").click();
   await ui.confirm(page, { ok: "保存" });
   await ui.expectError(page, "gateway.yaml.template がほかで変更されています");

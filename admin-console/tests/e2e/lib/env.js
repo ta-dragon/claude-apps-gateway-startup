@@ -15,23 +15,30 @@ function bash(rel, args = []) {
   return execFileSync("wsl.exe", ["-e", "bash", `${wslTests}/${rel}`, ...args], opt);
 }
 
-// テスト環境を作り直して、管理画面の URL（?t= 付き）を返す
-// URL が出てから接続できるまで少し間があるため、このマシンから開けるまで待つ
+// テスト環境を作り直して、管理画面の URL を返す
+// 起動の表示が出てから接続できるまで少し間があるため、このマシンから開けるまで待つ
 async function fresh() {
   const out = bash("e2e/fresh.sh").trim().split("\n");
   const url = out[out.length - 1];
-  if (!/\?t=/.test(url)) throw new Error("管理画面の URL を取れませんでした: " + out.join("\n"));
+  if (!/^http:\/\/127\.0\.0\.1:18765\/$/.test(url)) throw new Error("管理画面の URL を取れませんでした: " + out.join("\n"));
   for (let i = 0; i < 60; i++) {
-    try { await fetch("http://127.0.0.1:18765/", { redirect: "manual" }); return url; } catch { /* まだ */ }
+    try { await fetch("http://127.0.0.1:18765/healthz"); return url; } catch { /* まだ */ }
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new Error("管理画面に接続できません: " + url);
 }
 
-// URL のトークンを cookie に入れて、画面を開ける状態にする
-async function login(context, url) {
-  const token = new URL(url).searchParams.get("t");
-  await context.addCookies([{ name: "acs", value: token, url: "http://127.0.0.1:18765", httpOnly: true, sameSite: "Strict" }]);
+// 模擬の Cognito でログインする人。null で既定（管理者の admin@example.co.jp）に戻す
+function setIdpUser(user) {
+  if (!user) fs.rmSync(file("idp-user.json"), { force: true });
+  else fs.writeFileSync(file("idp-user.json"), JSON.stringify(user));
+}
+
+// 模擬の Cognito でログインし、このブラウザ（context）にセッションのクッキーを入れる
+async function login(context) {
+  setIdpUser(null);
+  const r = await context.request.get("http://127.0.0.1:18765/login");
+  if (!r.ok()) throw new Error(`ログインできません: HTTP ${r.status()} ${await r.text()}`);
 }
 
 const file = (...p) => path.join(TESTS, ...p);
@@ -57,13 +64,16 @@ function sql(statement) {
 }
 // 今日の日付（UTC。ゲートウェイの日の区切り）
 const todayUtc = () => new Date().toISOString().slice(0, 10);
-// 管理画面が書き換える gateway.yaml.template
-const template = () => fs.readFileSync(file("gw", "gateway.yaml.template"), "utf8");
-// 操作の記録（監査ログ）
+// 模擬の S3 のファイル（管理画面のテンプレートと記録の置き場所）
+const BUCKET = "claude-gateway-console-test";
+const s3File = (key) => file("s3", BUCKET, key);
+// 管理画面が書き換える gateway.yaml.template（S3 の今の版）と、その版の数
+const template = () => fs.readFileSync(s3File("gateway.yaml.template"), "utf8");
+const templateVersions = () => fs.readdirSync(file("s3", ".v", BUCKET, "gateway.yaml.template")).length;
+// 管理画面の出力（監査ログもここに1行の JSON で出る）
+const consoleOut = () => fs.readFileSync(file("console.out"), "utf8");
 function audit() {
-  const p = file("data", "audit.jsonl");
-  if (!fs.existsSync(p)) return [];
-  return fs.readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  return consoleOut().split("\n").filter((l) => l.startsWith('{"type": "audit"')).map((l) => JSON.parse(l));
 }
 
-module.exports = { TESTS, bash, fresh, login, mockState, setDeploy, setMockFail, sql, todayUtc, template, audit, file };
+module.exports = { TESTS, bash, fresh, login, setIdpUser, mockState, setDeploy, setMockFail, sql, todayUtc, template, templateVersions, s3File, audit, consoleOut, file };

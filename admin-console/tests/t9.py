@@ -1,7 +1,7 @@
 # 単体テスト: トップ画面（/api/dashboard）の集計
 import os, sys, tempfile, datetime as dt
 work = tempfile.mkdtemp()
-os.environ.update(GATEWAY_DIR=os.path.join(work, "gw"), CONSOLE_DATA_DIR=os.path.join(work, "data"), AWS_REGION="ap-northeast-1")
+os.environ.update(AWS_REGION="ap-northeast-1")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import console as C
 

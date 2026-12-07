@@ -2,7 +2,7 @@
 # 部署タグ（部・係）のテスト。up.sh 直後の状態で実行する
 T="$(cd "$(dirname "$0")" && pwd)"; cd "$T"
 B=http://127.0.0.1:18765; J=/tmp/ck6; rm -f $J
-curl -s -c $J -o /dev/null "$(grep -o 'http://127.0.0.1:18765/?t=[A-Za-z0-9_-]*' console.out)"
+bash login.sh $J >/dev/null
 pass=0; failn=0
 ok() { if [ "$1" = "$2" ]; then pass=$((pass+1)); echo "PASS $3"; else failn=$((failn+1)); echo "FAIL $3 (want $2 got $1)"; fi; }
 A() { local m=$1 p=$2; shift 2; curl -s -o /tmp/ct6.body -w '%{http_code}' -b $J -X "$m" -H 'X-Console: 1' -H 'Content-Type: application/json' "$B/api/$p" "$@"; }
@@ -77,5 +77,5 @@ ok "$(A DELETE tags/tag-sales-1)" 200 "空の2段目を削除"
 ok "$(A DELETE tags/tag-sales)" 200 "空のいちばん上を削除"
 A GET limits >/dev/null; ok "$(jqb 'any((l["scope"].get("rbac_group_id") or "")=="tag-sales" for l in d["limits"])')" False "部署の上限も削除"
 ok "$(A DELETE groups/claude-standard)" 400 "グループ削除は従来どおり"
-grep -q '"tag.create"' data/audit.jsonl && grep -q '"tag.delete"' data/audit.jsonl && ok 1 1 "監査ログに記録" || ok 0 1 "監査ログに記録"
+grep -q '"tag.create"' console.out && grep -q '"tag.delete"' console.out && ok 1 1 "監査ログに記録" || ok 0 1 "監査ログに記録"
 echo "== 結果: PASS $pass / FAIL $failn"

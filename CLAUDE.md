@@ -13,39 +13,32 @@ claude-apps-gateway（anthropic-on-aws の Claude 用ゲートウェイ）を AW
 | パス | 内容 |
 | --- | --- |
 | `claude-apps-gateway-構築手順書.html` | 構築手順書（Cognito 認証・50ユーザー想定）。元の原稿は claude.ai のドキュメントにあり、この HTML はそこから書き出したもの |
-| `admin-console/` | 作業用 PC（WSL）で動かす、ローカル専用の管理画面。使い方は `admin-console/README.md` |
+| `admin-console/` | 管理画面。AWS（ECS Fargate Spot。ロードバランサーはゲートウェイのものに相乗りし、ホスト名で振り分ける）に置き、Cognito の管理者グループの人だけがログインする。使い方は `admin-console/README.md` |
 | `.impeccable/config.json` | impeccable スキルのデザイン検査の設定 |
 
-次のファイル・フォルダはコミットしません: `aws-icons/`、`test2.sh`、`admin-console/data/`（利用者のメールアドレスが入る）、`.impeccable/critique/`、`admin-console/tests/.bin/`（ゲートウェイの実行ファイル）、`admin-console/tests/e2e/node_modules/`・`test-results/`・`playwright-report/`。
+次のファイル・フォルダはコミットしません: `aws-icons/`、`test2.sh`、`admin-console/data/`（以前の版が作ったもの。利用者のメールアドレスが入る）、`.impeccable/critique/`、`admin-console/tests/.bin/`（ゲートウェイの実行ファイル）、テストが作るもの（`admin-console/tests/` の `gw/`・`s3/`・`cb/`・`idp-user.json` など）、`admin-console/tests/e2e/node_modules/`・`test-results/`・`playwright-report/`。
 
 ## 管理画面（admin-console）
 
 ### 構成
 
-- `console.py`: サーバー。Python 標準ライブラリと PyYAML だけを使い、AWS には `aws` CLI を subprocess で呼び出します。既定のポートは 18765 で、起動時に表示されるトークン付きの URL で開きます。
+- `console.py`: サーバー。Python 標準ライブラリと PyYAML だけを使い、AWS には `aws` CLI を subprocess で呼び出します。ECS Fargate で 1台だけ動かし、ポート 18765 で待ち受けます。設定はすべて環境変数で受け取ります（一覧は `admin-console/README.md`）。
+- ログイン: Cognito の認可コードフロー（PKCE・state・nonce）。管理画面用のアプリケーションクライアント（シークレットつき）を使い、ID トークンの `cognito:groups` に `gateway.yaml.template` の `admin.admin_groups` のグループがある人だけを入れます。セッションはメモリに持ち、8時間で切れ、15分ごとに Cognito で確かめ直します。
+- 置き場所: `gateway.yaml.template`・`state.json`・`apply.json` は S3（バージョン管理つき）に置き、`If-Match` で書きます。監査ログは標準出力に1行の JSON で出し、CloudWatch Logs に残します。
+- 反映: CodeBuild（`<GATEWAY_NAME>-admin-console-apply`）を始め、`aws/apply.sh` が反映先と policies を確かめてから deploy.sh を実行します。経過は CodeBuild とそのログから読みます。
 - `static/index.html`・`app.js`・`style.css`: 画面。ビルドの手順はありません。
+- `aws/`: AWS に置くための道具。`deploy-console.sh`（作業用 PC で実行）、`console-stack.yaml`（CloudFormation）、`Dockerfile`、`apply.sh`。
 - 画面のタブ: ホーム / ユーザー / グループとモデル / 部署 / 利用料 / 利用上限 / 反映（デプロイ）。
 
-### 起動（WSL）
+### AWS に置く・更新する（WSL）
 
 ```bash
 export AWS_PROFILE=claude-gw
 export AWS_REGION=ap-northeast-1
-cd ~/admin-console          # このリポジトリの admin-console を置いた場所
-python3 console.py
+bash admin-console/aws/deploy-console.sh
 ```
 
-読み取る環境変数:
-
-| 変数 | 既定値・意味 |
-| --- | --- |
-| `GATEWAY_DIR` | `~/anthropic-on-aws/claude-apps-gateway/cdk`。ここの `gateway.yaml.template` と `.env` を読み、反映では `scripts/deploy.sh` を実行する |
-| `GW` | ゲートウェイの URL。なければ `.env` の `GATEWAY_HOSTNAME` から作る |
-| `POOL_ID` | Cognito のユーザープール ID。なければ `.env` の `OIDC_ISSUER` から取る |
-| `AWS_REGION` | なければ `AWS_DEFAULT_REGION` |
-| `ADMIN_KEY_SECRET` | 管理 API の書き込み用キーを入れた Secrets Manager の名前。既定は `<GATEWAY_NAME>-admin-write-key` |
-| `CONSOLE_PORT` | 18765 |
-| `CONSOLE_DATA_DIR` | `admin-console/data` |
+ゲートウェイの `.env` と cdk フォルダ（`GATEWAY_DIR`、既定は `~/anthropic-on-aws/claude-apps-gateway/cdk`）を読みます。画面のコードを変えたら、もう一度実行すると画像を作り直して入れ替えます。WSL で `python3 console.py` を起動する使い方はやめました。
 
 Windows には `python3` がありません（Microsoft Store の案内が出るだけ）。Windows 側で構文の確認などをするときは `python` を使ってください。
 
@@ -54,22 +47,25 @@ Windows には `python3` がありません（Microsoft Store の案内が出る
 - CSP が厳しいので、HTML にインラインの `style` 属性や `<script>` を書かないでください。見た目は `style.css` に書き、動的に変える値は JavaScript の `el.style` で設定します。
 - `admin-console/` のファイルの改行は LF です。手順書の HTML は CRLF です。
 - 秘密の値（管理 API のキー、トークン、`.env` の中身）を画面やログに出さないでください。
-- 「使えるモデル」の一覧は `gateway.yaml.template` の `models:` から作ります（`console.py` の `catalog()`）。モデルを増やすときは、画面ではなく `models:` に追加します。
+- 「使えるモデル」の一覧は `gateway.yaml.template` の `models:` から作ります（`console.py` の `catalog()`）。モデルを増やすときは、画面ではなく `models:` に追加します。管理画面を AWS に置いたあとは、`gateway.yaml.template` の正本は S3 にあるので、S3 のものを直します。
+- 秘密の値（`.env`、管理画面用クライアントのシークレット、セッション）はファイルに書きません。`.env` は Secrets Manager（`<GATEWAY_NAME>-console-deploy-env`）に置き、CodeBuild だけが読みます。
 - モデルの設定（`managed.policies`）は上から順に判定し、最初に当てはまった行を使います。最後の `match: {}` の行は、画面では「既定のモデル」と呼んでいます。
 - ゲートウェイが記録するのは、ユーザーごと・日ごとの利用額だけです。トークン数やリクエスト数は取れません。
 
 ### テスト
 
-テストは `admin-console/tests/` にあり、WSL で `bash runall.sh` を実行して流します。実物のゲートウェイ（`get-claude.sh` で取ってくる）と PostgreSQL を使うので、新しい PC では最初に `admin-console/tests/README.md` の「準備」を済ませてください。
+テストは `admin-console/tests/` にあり、WSL で `bash runall.sh` を実行して流します。実物のゲートウェイ（`get-claude.sh` で取ってくる）と PostgreSQL を使うので、新しい PC では最初に `admin-console/tests/README.md` の「準備」を済ませてください。AWS の S3・CodeBuild・Logs は模擬の `aws`（`tests/bin/aws`）、Cognito のログインは `tests/fake_idp.py` で置き換えます。
 
 管理画面を変えたら、次を確かめてください。
 
 1. `node --check admin-console/static/app.js` と `python -m py_compile admin-console/console.py` が通る。
 2. `bash runall.sh` で全テストが通る。`console.py` が返すメッセージを変えたときも流す（`t7.sh` などがメッセージの文言を見ている）。
 3. Windows の PowerShell で、`admin-console/tests/e2e` の E2E テスト（`npx playwright test`）が通る。画面の文言・動きを変えたときは必ず流し、新しい画面や操作を足したら `specs/` にテストも足す。E2E はブラウザ（Edge）で画面を操作し、通知や確認ダイアログの文言も見ている。
-4. `bash dev-up.sh` でテスト環境を起動し、変えた画面をブラウザで開いて確かめる。
+4. `bash dev-up.sh` でテスト環境を起動し、変えた画面をブラウザで開いて確かめる（`http://127.0.0.1:18765/` を開くと、模擬の Cognito で管理者としてログインする）。
+5. `admin-console/aws/console-stack.yaml` を変えたら、`cfn-lint` で検査する（この PC では作業用フォルダの venv に入れて使った）。
 
 E2E を書くときの注意:
+- `ui.open` は、模擬の Cognito でログインしてから画面を開く。ログインする人やグループを変えるときは、先に `env.setIdpUser` を呼ぶ。
 - 保存などの操作のあとは、完了の通知（`ui.expectToast`）を待ってから次の画面へ移る。待たないと、保存が終わる前に次の画面が読み込まれる。
 - サーバーが `warn` を返すと、成功の通知はその注意で上書きされる。通知を確かめるときは、最後に出る文言を見る。
 

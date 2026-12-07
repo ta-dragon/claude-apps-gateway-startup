@@ -1,4 +1,4 @@
-// 起動時の URL でしか開けないことと、ホーム（ダッシュボード）の表示
+// ログイン（Cognito。テストでは模擬の Cognito）と、ホーム（ダッシュボード）の表示
 const { test, expect } = require("@playwright/test");
 const env = require("../lib/env");
 const ui = require("../lib/ui");
@@ -6,33 +6,52 @@ const ui = require("../lib/ui");
 test.describe.configure({ mode: "serial" });
 let url;
 test.beforeAll(async () => { url = await env.fresh(); });
+test.afterEach(() => env.setIdpUser(null));
 
-test.describe("トークン", () => {
-  test("トークンなしでは開けない", async ({ page }) => {
-    const r = await page.goto("/");
-    expect(r.status()).toBe(403);
-    await expect(page.locator("body")).toContainText("?t= 付き");
-  });
-
-  test("違うトークンでは開けない", async ({ page }) => {
-    const r = await page.goto("/?t=wrong-token");
-    expect(r.status()).toBe(403);
-    await expect(page.locator("body")).toContainText("トークンが違います");
-  });
-
-  test("起動時の URL で開くとホームが出て、URL からトークンが消える", async ({ page }) => {
-    await page.goto(url);
+test.describe("ログイン", () => {
+  test("開くと Cognito でログインして、ホームが出る", async ({ page }) => {
+    await page.goto("/");
     await expect(page).toHaveURL(/127\.0\.0\.1:18765\/#home$/);
     await expect(page.locator("#tab-home")).toBeVisible();
+    await expect(page.locator("#whoami")).toHaveText("admin@example.co.jp");
     await expect(page.locator("#envGw")).toHaveText("127.0.0.1:18080");
     await expect(page.locator("#envPool")).toHaveText("ap-northeast-1_TestPool1");
     await expect(page.locator("#envRegion")).toHaveText("ap-northeast-1");
   });
 
+  test("管理者グループに入っていない人は入れない", async ({ page }) => {
+    env.setIdpUser({ email: "a@example.co.jp", username: "sub-a", groups: ["claude-power"] });
+    const r = await page.goto("/");
+    expect(r.status()).toBe(403);
+    await expect(page.locator("h1")).toHaveText("権限がありません");
+    await expect(page.locator("body")).toContainText("a@example.co.jp は管理者グループ（claude-admins）に入っていないため");
+    await expect(page.getByRole("link", { name: "別のアカウントでログインする" })).toBeVisible();
+    expect((await page.request.get("/api/status")).status()).toBe(401);
+  });
+
   test("画面以外からの書き込みは受け付けない", async ({ page }) => {
-    await env.login(page.context(), url);
+    await env.login(page.context());
     const r = await page.request.post("/api/groups", { data: { name: "x-evil" } });
     expect(r.status()).toBe(403);
+  });
+
+  test("ログアウトすると、ログアウトの画面になり、API を使えなくなる", async ({ page }) => {
+    await ui.open(page, url, "home");
+    await page.locator("#logoutBtn").click();
+    await expect(page).toHaveURL(/\/logged-out$/);
+    await expect(page.locator("h1")).toHaveText("ログアウトしました");
+    expect((await page.request.get("/api/status")).status()).toBe(401);
+    await page.getByRole("link", { name: "もう一度ログインする" }).click();
+    await expect(page.locator("#whoami")).toHaveText("admin@example.co.jp");
+  });
+
+  test("ログインが切れたら、ログインし直して画面に戻る", async ({ page }) => {
+    await ui.open(page, url, "users");
+    env.bash("restart-console.sh");  // 管理画面を起動し直すと、セッションは消える
+    await page.locator('#tab-users [data-reload="users"]').click();
+    await expect(page.locator("#whoami")).toHaveText("admin@example.co.jp");
+    await expect(page).toHaveURL(/\/#users$/);
+    await expect(page.locator("#tab-users")).toBeVisible();
   });
 });
 

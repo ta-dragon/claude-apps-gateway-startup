@@ -1,5 +1,5 @@
 cd "$(dirname "$0")"; B=http://127.0.0.1:18765; J=/tmp/ck5
-curl -s -c $J -o /dev/null "$(grep -o 'http://127.0.0.1:18765/?t=[A-Za-z0-9_-]*' console.out)"
+bash login.sh $J >/dev/null
 A() { local m=$1 p=$2; shift 2; curl -s -b $J -X "$m" -H 'X-Console: 1' -H 'Content-Type: application/json' "$B/api/$p" "$@"; }
 A GET policies > /tmp/p5.json
 E=$(python3 -c "import json; d=json.load(open('/tmp/p5.json')); e=[{'src':p['src'],'groups':p['groups'],'models':p['models']} for p in d['policies']]; e.insert(len(e)-1,{'src':None,'groups':['pre-made'],'models':['claude-haiku-5-5']}); print(json.dumps({'etag':d['etag'],'policies':e}))")

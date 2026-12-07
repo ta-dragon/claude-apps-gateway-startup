@@ -2,8 +2,14 @@
 import os, sys, shutil, subprocess, tempfile, json, time, urllib.request, yaml
 T = os.path.dirname(os.path.abspath(__file__))
 work = tempfile.mkdtemp()
-shutil.copytree(os.path.join(T, "gwdir"), os.path.join(work, "gw"))
-os.environ.update(GATEWAY_DIR=os.path.join(work, "gw"), CONSOLE_DATA_DIR=os.path.join(work, "data"), AWS_REGION="ap-northeast-1")
+GWD = os.path.join(work, "gw")
+shutil.copytree(os.path.join(T, "gwdir"), GWD)
+# テンプレートは S3（模擬の aws が $MOCK_S3 のフォルダに置く）
+TPL = os.path.join(work, "s3", "bkt", "gateway.yaml.template")
+os.makedirs(os.path.dirname(TPL))
+shutil.copy(os.path.join(T, "gwdir", "gateway.yaml.template"), TPL)
+os.environ.update(AWS_REGION="ap-northeast-1", CONSOLE_BUCKET="bkt", MOCK_S3=os.path.join(work, "s3"),
+                  MOCK_STATE=os.path.join(work, "mock-state.json"), PATH=os.path.join(T, "bin") + os.pathsep + os.environ["PATH"])
 sys.path.insert(0, os.path.dirname(T))
 import console as C
 P = F = 0
@@ -25,10 +31,10 @@ e = E(); e[0], e[1] = e[1], e[0]; e.insert(2, {"src": None, "groups": ["claude-s
 C.write_policies(et(), e, "t")
 s2 = C.template_state()
 ok([(p["groups"], p["models"]) for p in s2["policies"]] == [(["claude-standard"], ["claude-sonnet-5-5", "claude-haiku-5-5"]), (["claude-power", "claude-admins"], ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]), (["claude-sales"], ["claude-haiku-5-5"]), ([], ["claude-sonnet-5-5", "claude-haiku-5-5"])], "並べ替え・追加・変更が反映")
-doc = C.parse_template_text(open(C.TEMPLATE, encoding="utf-8").read())
+doc = C.parse_template_text(open(TPL, encoding="utf-8").read())
 base = doc["managed"]["policies"][-1]
 ok(base["code"].get("parentSettingsBehavior") == "merge" and base["desktop"]["banner"]["enabled"] is True, "基本ポリシーの他のキー（merge・desktop）を保持")
-txt = open(C.TEMPLATE, encoding="utf-8").read()
+txt = open(TPL, encoding="utf-8").read()
 ok("- match: {groups: [claude-standard]}" in txt, "match は1行で書く")
 # 削除
 e = E(); del e[2]; C.write_policies(et(), e, "t")
@@ -52,16 +58,16 @@ for tail in ["admin:\n  x: 1\n", "# comment at col 0\nadmin:\n  x: 1\n"]:
     s, en, ind = C.policies_span(t)
     ok(t.split("\n")[en].startswith(("admin:", "# comment")) and ind == 2, f"範囲の終わり: {tail.splitlines()[0]}")
 # managed の他のキー（例えば managed.foo）を壊さない
-t0 = open(C.TEMPLATE, encoding="utf-8").read()
-open(C.TEMPLATE, "w", encoding="utf-8").write(t0.replace("managed:\n  policies:\n", "managed:\n  policies:\n", 1).replace("\nadmin:\n", "  # trailing comment in managed\n\nadmin:\n", 1))
+t0 = open(TPL, encoding="utf-8").read()
+open(TPL, "w", encoding="utf-8").write(t0.replace("managed:\n  policies:\n", "managed:\n  policies:\n", 1).replace("\nadmin:\n", "  # trailing comment in managed\n\nadmin:\n", 1))
 C.write_policies(et(), E(), "t")
-ok("  # trailing comment in managed" in open(C.TEMPLATE, encoding="utf-8").read(), "policies の後のコメントを保持")
+ok("  # trailing comment in managed" in open(TPL, encoding="utf-8").read(), "policies の後のコメントを保持")
 # 組み立てて、実物のゲートウェイで起動できるか
 env = dict(os.environ)
-r = subprocess.run(["bash", "-c", 'set -a; . ./.env; set +a; PUBLIC_URL="https://${GATEWAY_HOSTNAME}" AWS_REGION="${BEDROCK_REGION}" OUT=/tmp/t2-stamped.yaml ./scripts/stamp-config.sh'], cwd=C.GATEWAY_DIR, capture_output=True, text=True)
+r = subprocess.run(["bash", "-c", 'set -a; . ./.env; set +a; PUBLIC_URL="https://${GATEWAY_HOSTNAME}" AWS_REGION="${BEDROCK_REGION}" OUT=/tmp/t2-stamped.yaml ./scripts/stamp-config.sh'], cwd=GWD, env=dict(os.environ, TEMPLATE=TPL), capture_output=True, text=True)
 ok(r.returncode == 0, "stamp-config.sh が通る " + r.stderr.strip()[-200:])
 e = E(); e.insert(0, {"src": None, "groups": ["claude-sales"], "models": ["claude-opus-5-5"]}); C.write_policies(et(), e, "t")
-subprocess.run(["bash", "-c", 'set -a; . ./.env; set +a; PUBLIC_URL="https://${GATEWAY_HOSTNAME}" AWS_REGION="${BEDROCK_REGION}" OUT=/tmp/t2-stamped.yaml ./scripts/stamp-config.sh'], cwd=C.GATEWAY_DIR, check=True, capture_output=True)
+subprocess.run(["bash", "-c", 'set -a; . ./.env; set +a; PUBLIC_URL="https://${GATEWAY_HOSTNAME}" AWS_REGION="${BEDROCK_REGION}" OUT=/tmp/t2-stamped.yaml ./scripts/stamp-config.sh'], cwd=GWD, env=dict(os.environ, TEMPLATE=TPL), check=True, capture_output=True)
 pols = yaml.safe_load(open("/tmp/t2-stamped.yaml"))["managed"]["policies"]
 fc = yaml.safe_load(open(os.path.join(T, "gateway-test.yaml")))
 fc["managed"]["policies"] = pols

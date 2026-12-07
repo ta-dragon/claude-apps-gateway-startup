@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# aws CLI の模擬（cognito-idp / secretsmanager / sts の一部）。状態は $MOCK_STATE の JSON
-import json, os, sys, uuid
+# aws CLI の模擬（cognito-idp / secretsmanager / sts / s3api / codebuild / logs の一部）。
+# Cognito の状態は $MOCK_STATE の JSON。S3 は $MOCK_S3 のフォルダ、CodeBuild とそのログは $MOCK_STATE と同じフォルダの cb/
+import hashlib, json, os, subprocess, sys, time, uuid
 args = sys.argv[1:]
 st_path = os.environ["MOCK_STATE"]
 st = json.load(open(st_path)) if os.path.exists(st_path) else {"users": {}, "groups": {}}
@@ -35,8 +36,101 @@ def user(name):
 def out_user(u):
     return {"Username": u["Username"], "Attributes": [{"Name": "sub", "Value": u["sub"]}, {"Name": "email", "Value": u["email"]}, {"Name": "email_verified", "Value": "true"}],
             "Enabled": u["Enabled"], "UserStatus": u["UserStatus"], "UserCreateDate": "2026-12-01T00:00:00+09:00"}
+VALUED = {"--bucket", "--key", "--version-id", "--output", "--region", "--body", "--content-type", "--if-match",
+          "--if-none-match", "--query", "--ids", "--cli-input-json", "--log-group-name", "--log-stream-name", "--next-token",
+          "--user-pool-id", "--client-id", "--secret-id"}
+def positional():
+    out, i = [], 2
+    while i < len(args):
+        if args[i] in VALUED: i += 2; continue
+        if args[i].startswith("--"): i += 1; continue
+        out.append(args[i]); i += 1
+    return out
+# ---- S3（バージョン管理あり）: $MOCK_S3/<bucket>/<key> が今の版、$MOCK_S3/.v/<bucket>/<key>/<n> が各版
+S3 = os.environ.get("MOCK_S3", "")
+def s3_paths():
+    b, k = opt("--bucket"), opt("--key")
+    if not b or not k or ".." in k: die("InvalidRequest) bad bucket/key")
+    return os.path.join(S3, b, k), os.path.join(S3, ".v", b, k)
+def etag(data): return '"' + hashlib.md5(data).hexdigest() + '"'
+def latest(cur, vdir):
+    """今の版のバージョン ID。テストが直接書き換えたときは、新しい版として数える。"""
+    data = open(cur, "rb").read()
+    os.makedirs(vdir, exist_ok=True)
+    ns = sorted(int(n) for n in os.listdir(vdir))
+    if not ns or open(os.path.join(vdir, str(ns[-1])), "rb").read() != data:
+        n = (ns[-1] if ns else 0) + 1
+        open(os.path.join(vdir, str(n)), "wb").write(data); ns.append(n)
+    return f"v{ns[-1]}"
+# ---- CodeBuild: start-build で aws/apply.sh を裏で動かす
+CB = os.path.join(os.path.dirname(os.environ["MOCK_STATE"]), "cb")
+def build_status(b):
+    rc = os.path.join(CB, b["stream"] + ".rc")
+    if os.path.exists(rc):
+        return "SUCCEEDED" if open(rc).read().strip() == "0" else "FAILED"
+    try: os.kill(b["pid"], 0); return "IN_PROGRESS"
+    except OSError: return "FAILED"
 r = {}
-if svc == "sts": r = {"Account": "123456789012"}
+if svc == "sts":
+    if opt("--query") == "Account": print("123456789012"); sys.exit(0)
+    r = {"Account": "123456789012"}
+elif svc == "s3api" and op == "get-object":
+    cur, vdir = s3_paths()
+    if not os.path.exists(cur): die("NoSuchKey) when calling the GetObject operation: The specified key does not exist.")
+    vid = latest(cur, vdir)
+    want = opt("--version-id")
+    src = cur
+    if want:
+        src = os.path.join(vdir, want.lstrip("v"))
+        if not want.startswith("v") or not os.path.exists(src): die("NoSuchVersion) when calling the GetObject operation: The specified version does not exist.")
+        vid = want
+    data = open(src, "rb").read()
+    open(positional()[0], "wb").write(data)
+    r = {"ETag": etag(data), "VersionId": vid, "ContentLength": len(data)}
+elif svc == "s3api" and op == "put-object":
+    cur, vdir = s3_paths()
+    data = open(opt("--body"), "rb").read()
+    exists = os.path.exists(cur)
+    if opt("--if-none-match") and exists: die("PreconditionFailed) when calling the PutObject operation: At least one of the pre-conditions you specified did not hold")
+    if opt("--if-match") and (not exists or etag(open(cur, "rb").read()) != opt("--if-match")):
+        die("PreconditionFailed) when calling the PutObject operation: At least one of the pre-conditions you specified did not hold")
+    if exists: latest(cur, vdir)
+    os.makedirs(os.path.dirname(cur), exist_ok=True)
+    open(cur, "wb").write(data)
+    r = {"ETag": etag(data), "VersionId": latest(cur, vdir)}
+elif svc == "codebuild" and op == "start-build":
+    req = json.loads(opt("--cli-input-json"))
+    stream = str(uuid.uuid4()); bid = f"{req['projectName']}:{stream}"
+    os.makedirs(CB, exist_ok=True)
+    env = dict(os.environ, GATEWAY_DIR=os.environ["MOCK_GATEWAY_DIR"])
+    for e in req.get("environmentVariablesOverride", []): env[e["name"]] = e["value"]
+    log, rc = os.path.join(CB, stream + ".log"), os.path.join(CB, stream + ".rc")
+    p = subprocess.Popen(["bash", "-c", 'bash "$MOCK_APPLY_SH" > "$1" 2>&1; echo $? > "$2"', "x", log, rc], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    b = {"id": bid, "project": req["projectName"], "stream": stream, "pid": p.pid, "env": req.get("environmentVariablesOverride", [])}
+    json.dump(b, open(os.path.join(CB, stream + ".json"), "w"))
+    r = {"build": {"id": bid, "buildStatus": "IN_PROGRESS"}}
+elif svc == "codebuild" and op == "batch-get-builds":
+    out = []
+    for bid in [opt("--ids")]:
+        p = os.path.join(CB, bid.split(":", 1)[-1] + ".json")
+        if not os.path.exists(p): continue
+        b = json.load(open(p))
+        out.append({"id": bid, "buildStatus": build_status(b),
+                    "logs": {"groupName": f"/aws/codebuild/{b['project']}", "streamName": b["stream"]}})
+    r = {"builds": out}
+elif svc == "logs" and op == "get-log-events":
+    p = os.path.join(CB, opt("--log-stream-name") + ".log")
+    if not os.path.exists(p): die("ResourceNotFoundException) when calling the GetLogEvents operation: The specified log stream does not exist.")
+    lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
+    if lines and lines[-1] == "": lines.pop()
+    tok = opt("--next-token"); n = int(tok[2:]) if tok else 0
+    # 実物と同じく、1回に返す件数には上限がある
+    chunk = lines[n:n + 50]
+    r = {"events": [{"timestamp": int(time.time() * 1000), "message": l} for l in chunk], "nextForwardToken": f"f/{n + len(chunk)}"}
+elif op == "describe-user-pool-client":
+    if opt("--client-id") != os.environ.get("MOCK_CLIENT_ID"): die("ResourceNotFoundException) when calling DescribeUserPoolClient: client not found")
+    r = {"UserPoolClient": {"ClientId": opt("--client-id"), "ClientSecret": os.environ["MOCK_CLIENT_SECRET"]}}
 elif svc == "secretsmanager":
     if opt("--secret-id") != "claude-gateway-admin-write-key": die("ResourceNotFoundException) when calling GetSecretValue: not found")
     r = {"SecretString": os.environ["MOCK_ADMIN_KEY"]}

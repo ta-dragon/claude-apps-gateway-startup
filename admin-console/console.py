@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""claude-apps-gateway 管理画面（作業用 PC のローカル専用）
+"""claude-apps-gateway 管理画面（AWS の ECS Fargate で動かす）
 
-使い方（WSL のターミナルで、AWS_PROFILE と AWS_REGION を設定し VPN に接続してから）:
-    python3 console.py
-表示された http://127.0.0.1:18765/?t=... をブラウザで開く。
+ゲートウェイと同じ VPC の社内向けロードバランサーの奥で動き、VPN の内側からだけ開ける。
+ゲートウェイと同じ Cognito のユーザープールでサインインし、gateway.yaml.template の
+admin.admin_groups に入っている人だけが使える。
 
-必要なもの: Python 3.10 以上、PyYAML（python3-yaml）、AWS CLI v2。追加のインストールは不要。
+設定はすべて環境変数で受け取る（ECS のタスク定義。aws/console-stack.yaml が設定する）。
+必要なもの: Python 3.10 以上、PyYAML、AWS CLI v2（aws/Dockerfile の画像に入っている）。
 """
+import base64
 import copy
 import datetime as dt
-import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,11 +33,8 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
-DATA = Path(os.environ.get("CONSOLE_DATA_DIR", str(HERE / "data")))
 PORT = int(os.environ.get("CONSOLE_PORT", "18765"))
-GATEWAY_DIR = Path(os.path.expanduser(os.environ.get(
-    "GATEWAY_DIR", "~/anthropic-on-aws/claude-apps-gateway/cdk")))
-TEMPLATE = GATEWAY_DIR / "gateway.yaml.template"
+LISTEN = os.environ.get("CONSOLE_LISTEN", "0.0.0.0")
 
 GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 EMAIL_RE = re.compile(r"^[^@\s,;\"'<>]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -54,32 +51,31 @@ class Fail(Exception):
         self.status = status
 
 
-# ---------------------------------------------------------------- 設定の読み込み
-def read_env_file(path):
-    """.env から必要な値だけを読む（シークレットは保持しない）。"""
-    want = {"GATEWAY_NAME", "GATEWAY_HOSTNAME", "OIDC_ISSUER", "ALLOWED_EMAIL_DOMAINS", "BEDROCK_REGION"}
-    out = {}
-    try:
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
-            m = re.match(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$", line)
-            if m and m.group(1) in want:
-                v = m.group(2).strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
-                    v = v[1:-1]
-                out[m.group(1)] = v
-    except FileNotFoundError:
-        pass
-    return out
-
-
-ENV = read_env_file(GATEWAY_DIR / ".env")
-REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
-POOL_ID = os.environ.get("POOL_ID") or (ENV.get("OIDC_ISSUER", "").rstrip("/").rsplit("/", 1)[-1] if ENV.get("OIDC_ISSUER") else "")
-GW = (os.environ.get("GW") or (f"https://{ENV['GATEWAY_HOSTNAME']}" if ENV.get("GATEWAY_HOSTNAME") else "")).rstrip("/")
-ADMIN_SECRET_ID = os.environ.get("ADMIN_KEY_SECRET") or f"{ENV.get('GATEWAY_NAME', 'claude-gateway')}-admin-write-key"
-ALLOWED_DOMAINS = [d.strip().lower() for d in ENV.get("ALLOWED_EMAIL_DOMAINS", "").split(",") if d.strip()]
+# ---------------------------------------------------------------- 設定の読み込み（環境変数）
+E = os.environ.get
+REGION = E("AWS_REGION") or E("AWS_DEFAULT_REGION") or ""
+POOL_ID = E("POOL_ID") or ""
+GW = (E("GW") or "").rstrip("/")
+GATEWAY_NAME = E("GATEWAY_NAME") or "claude-gateway"
+ADMIN_SECRET_ID = E("ADMIN_KEY_SECRET") or f"{GATEWAY_NAME}-admin-write-key"
+ALLOWED_DOMAINS = [d.strip().lower() for d in (E("ALLOWED_EMAIL_DOMAINS") or "").split(",") if d.strip()]
+CONSOLE_URL = (E("CONSOLE_URL") or "").rstrip("/")      # 例: https://claude-admin.ai.example.co.jp
+CLIENT_ID = E("CONSOLE_CLIENT_ID") or ""                 # 管理画面用の Cognito アプリケーションクライアント
+OIDC_ISSUER = (E("OIDC_ISSUER") or (f"https://cognito-idp.{REGION}.amazonaws.com/{POOL_ID}" if REGION and POOL_ID else "")).rstrip("/")
+BUCKET = E("CONSOLE_BUCKET") or ""                       # gateway.yaml.template と記録を置く S3 バケット
+APPLY_PROJECT = E("APPLY_PROJECT") or ""                 # 反映（deploy.sh）を実行する CodeBuild のプロジェクト
+SESSION_HOURS = float(E("SESSION_HOURS") or "8")         # ログインしてから切れるまで
+RECHECK_MINUTES = float(E("SESSION_RECHECK_MINUTES") or "15")  # Cognito で権限を確かめ直す間隔
+TEMPLATE_KEY = "gateway.yaml.template"
+STATE_KEY = "state.json"
+APPLY_KEY = "apply.json"
 ADMIN_KEY = None  # Secrets Manager から取り出してメモリにだけ置く
+CLIENT_SECRET = None  # 管理画面用クライアントのシークレット。起動時に Cognito から読み、メモリにだけ置く
 ACCOUNT = ""  # 起動時に sts get-caller-identity で確かめた AWS アカウント
+
+
+def is_loopback(host):
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def check_gw_url(url):
@@ -89,9 +85,21 @@ def check_gw_url(url):
         return f"GW（{url}）にはパス・認証情報・? 以降を含めず、https://ホスト名 の形で指定します"
     if p.scheme == "https" and p.hostname:
         return None
-    if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost", "::1"):
-        return None  # 作業用 PC 上の試験用ゲートウェイだけ http を認める
+    if p.scheme == "http" and is_loopback(p.hostname):
+        return None  # テスト用のゲートウェイ（同じマシンの中）だけ http を認める
     return f"GW（{url}）は https:// で始めます（http は 127.0.0.1・localhost だけ）"
+
+
+def check_url(name, url, path_ok=False):
+    """https://ホスト名 の形か（テスト用に 127.0.0.1 の http も認める）。問題があれば理由を返す。"""
+    p = urllib.parse.urlsplit(url or "")
+    if not url:
+        return f"{name} が設定されていません"
+    if p.username or p.password or p.query or p.fragment or (not path_ok and p.path not in ("", "/")):
+        return f"{name}（{url}）は https://ホスト名 の形で指定します"
+    if (p.scheme == "https" and p.hostname) or (p.scheme == "http" and is_loopback(p.hostname)):
+        return None
+    return f"{name}（{url}）は https:// で始めます"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -105,17 +113,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 LOCK = threading.RLock()  # Cognito・テンプレートの書き換えを1つずつ行う
+CTX = threading.local()  # 今の要求を送ってきた人（監査ログに残す）
 
 
 # ---------------------------------------------------------------- 監査ログ
-def audit(action, target, ok, detail=None):
-    DATA.mkdir(parents=True, exist_ok=True)
-    rec = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-           "action": action, "target": target, "ok": ok}
+# 1行の JSON として標準出力に出す。ECS が CloudWatch Logs に送り、そこに残る。
+def audit(action, target, ok, detail=None, by=None):
+    rec = {"type": "audit", "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+           "by": by or getattr(CTX, "user", None), "action": action, "target": target, "ok": ok}
     if detail is not None:
         rec["detail"] = detail
-    with open(DATA / "audit.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(json.dumps(rec, ensure_ascii=False), flush=True)
 
 
 # ---------------------------------------------------------------- AWS CLI
@@ -126,7 +134,7 @@ def aws(*args, timeout=60):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
-        raise Fail("aws コマンドが見つかりません（手順0-6）", 500)
+        raise Fail("aws コマンドが見つかりません", 500)
     except subprocess.TimeoutExpired:
         raise Fail(f"aws {args[0]} {args[1]} が {timeout} 秒以内に終わりませんでした", 504)
     if p.returncode != 0:
@@ -138,6 +146,58 @@ def aws(*args, timeout=60):
 
 def cognito(op, *args, **kw):
     return aws("cognito-idp", op, "--user-pool-id", POOL_ID, *args, **kw)
+
+
+# ---------------------------------------------------------------- S3（テンプレートと記録の置き場所）
+# バケットはバージョン管理を有効にしてあり、書き換える前の版は S3 に残る。
+def s3_get(key, version=None):
+    """(本文, ETag, バージョン ID) を返す。ないときは (None, None, None)。"""
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "body")
+        args = ["s3api", "get-object", "--bucket", BUCKET, "--key", key]
+        if version:
+            args += ["--version-id", version]
+        try:
+            meta = aws(*args, out)
+        except Fail as e:
+            if "NoSuchKey" in str(e) or "Not Found" in str(e) or "(404)" in str(e):
+                return None, None, None
+            raise
+        return Path(out).read_text(encoding="utf-8"), meta.get("ETag"), meta.get("VersionId")
+
+
+def s3_put(key, text, if_match=None, if_none_match=False, ctype="text/plain; charset=utf-8"):
+    """書いた版のバージョン ID を返す。if_match があれば、その ETag のときだけ書く（重ならないように）。"""
+    with tempfile.TemporaryDirectory() as td:
+        body = os.path.join(td, "body")
+        Path(body).write_text(text, encoding="utf-8")
+        args = ["s3api", "put-object", "--bucket", BUCKET, "--key", key, "--body", body, "--content-type", ctype]
+        if if_match:
+            args += ["--if-match", if_match]
+        if if_none_match:
+            args += ["--if-none-match", "*"]
+        try:
+            return aws(*args).get("VersionId")
+        except Fail as e:
+            if "PreconditionFailed" in str(e) or "ConditionalRequestConflict" in str(e) or "(412)" in str(e):
+                raise Fail(f"{key} がほかで変更されています。画面を読み込み直してください", 409)
+            raise
+
+
+def s3_json(key):
+    text, etag, _ = s3_get(key)
+    if text is None:
+        return {}, None
+    try:
+        v = json.loads(text)
+    except ValueError:
+        raise Fail(f"S3 の {key} を JSON として読めません", 500)
+    return (v if isinstance(v, dict) else {}), etag
+
+
+def s3_put_json(key, obj, if_match=None):
+    s3_put(key, json.dumps(obj, ensure_ascii=False, indent=1), if_match=if_match,
+           if_none_match=if_match is None, ctype="application/json")
 
 
 def attr(user, name):
@@ -277,7 +337,7 @@ def gw(method, path, query=None, body=None, timeout=30):
             msg = e.reason
         raise Fail(f"ゲートウェイが HTTP {e.code} を返しました: {msg}", 502)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise Fail(f"ゲートウェイに接続できません（VPN 接続と GW={GW} を確認）: {getattr(e, 'reason', e)}", 502)
+        raise Fail(f"ゲートウェイに接続できません（GW={GW} と、ゲートウェイのロードバランサーのセキュリティグループを確認）: {getattr(e, 'reason', e)}", 502)
 
 
 def all_limits():
@@ -434,16 +494,26 @@ def model_key(p):
     return "code" if "code" in p or "cli" not in p else "cli"
 
 
-def read_template():
-    try:
-        text = TEMPLATE.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise Fail(f"{TEMPLATE} がありません。GATEWAY_DIR を確認してください", 500)
+def read_template_obj(version=None):
+    """S3 の gateway.yaml.template。(本文, 中身, S3 の ETag, バージョン ID) を返す。"""
+    text, etag, ver = s3_get(TEMPLATE_KEY, version)
+    if text is None:
+        raise Fail(f"s3://{BUCKET}/{TEMPLATE_KEY} がありません。aws/deploy-console.sh で置いてください", 500)
     try:
         doc = parse_template_text(text)
     except yaml.YAMLError as e:
         raise Fail(f"gateway.yaml.template を YAML として読めません: {e}", 500)
+    return text, doc, etag, ver
+
+
+def read_template():
+    text, doc, _, _ = read_template_obj()
     return text, doc
+
+
+def admin_groups(doc):
+    gs = (doc.get("admin") or {}).get("admin_groups") or []
+    return [g for g in gs if isinstance(g, str)] if isinstance(gs, list) else []
 
 
 def catalog(doc):
@@ -513,7 +583,7 @@ def template_state():
     st = load_state()
     dep = st.get("deployed_policies")
     return {"etag": hashlib.sha256(text.encode()).hexdigest(), "models": cat, "policies": out,
-            "ng": ng, "warn": warn, "adminGroups": ((doc.get("admin") or {}).get("admin_groups") or []),
+            "ng": ng, "warn": warn, "adminGroups": admin_groups(doc),
             "deployed": dep, "deployedAt": st.get("deployed_at"),
             "deployedGroups": sorted({g for p in dep or [] for g in policy_groups(p)}),
             "pending": st.get("deployed_policies") != pols}
@@ -567,8 +637,8 @@ def write_policies(etag, edits, reason):
     with LOCK:
         # 反映中に書き換えると、検査した内容と deploy.sh が使う内容がずれるため止める
         if JOB.busy():
-            raise Fail("反映（deploy.sh）の実行中は、モデル設定を保存できません。反映が終わってから保存してください", 409)
-        text, doc = read_template()
+            raise Fail("反映の実行中は、モデル設定を保存できません。反映が終わってから保存してください", 409)
+        text, doc, s3etag, oldver = read_template_obj()
         if hashlib.sha256(text.encode()).hexdigest() != etag:
             raise Fail("gateway.yaml.template がほかで変更されています。画面を読み込み直してください", 409)
         new = build_policies(doc, edits)
@@ -589,43 +659,33 @@ def write_policies(etag, edits, reason):
         (a.get("managed") or {}).pop("policies", None)
         if got != new or a != b:
             raise Fail("書き換え後の内容が想定と違うため中止しました（policies 以外が変わる）", 500)
-        bdir = DATA / "backups"
-        bdir.mkdir(parents=True, exist_ok=True)
-        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        shutil.copy2(TEMPLATE, bdir / f"gateway.yaml.template.{stamp}")
-        fd, tmp = tempfile.mkstemp(dir=str(TEMPLATE.parent), prefix=".gateway.yaml.template.")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        os.chmod(tmp, os.stat(TEMPLATE).st_mode & 0o777)
-        os.replace(tmp, TEMPLATE)
+        # 前の版は S3 のバージョンとして残る。読んだときと同じ版のときだけ書く
+        newver = s3_put(TEMPLATE_KEY, new_text, if_match=s3etag)
         audit("policies.save", "gateway.yaml.template", True,
-              {"reason": reason, "backup": f"gateway.yaml.template.{stamp}",
+              {"reason": reason, "previousVersion": oldver, "version": newver,
                "policies": [{"groups": (p.get("match") or {}).get("groups", "全員"),
                              "models": (p.get(model_key(p)) or {}).get("availableModels")} for p in new]})
         return warn
 
 
-# ---------------------------------------------------------------- 反映（deploy.sh）
-STATE_FILE = DATA / "state.json"
+# ---------------------------------------------------------------- 反映（CodeBuild で deploy.sh を実行する）
+# 記録（S3）:
+#   state.json  反映済みのモデル設定（deployed_policies）と、削除した部署の控え（tag_archive）
+#   apply.json  実行中・直近の反映（CodeBuild のビルド ID、確認画面で見た内容、画面に出す行）
+STATE_LOCK = threading.Lock()
 
 
 def load_state():
-    try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return {}
+    return s3_json(STATE_KEY)[0]
 
 
-def save_state(st):
-    DATA.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
-
-
-APPLY_LOCK = DATA / "apply.lock"  # 反映中は、この管理画面か deploy.sh を包む bash がこのファイルの flock を持つ
-APPLY_RUN = DATA / "apply.json"   # 実行中・直近の反映の記録（管理画面を再起動しても引き継ぐ）
-APPLY_RC = DATA / "apply.rc"      # deploy.sh の終了コード
+def update_state(fn):
+    """state.json を読み、fn で書き換えて保存する（ほかの書き込みと重なったら 409）。"""
+    with STATE_LOCK:
+        st, etag = s3_json(STATE_KEY)
+        fn(st)
+        s3_put_json(STATE_KEY, st, if_match=etag)
+        return st
 
 
 def now_iso():
@@ -637,266 +697,192 @@ def template_etag():
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def lock_apply():
-    """反映のロックを取る。ほかのプロセス（前の管理画面が始めた deploy.sh など）が持っていれば None。"""
-    DATA.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(APPLY_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd
-    except OSError:
-        os.close(fd)
-        return None
-
-
-def read_run():
-    try:
-        return json.loads(APPLY_RUN.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return None
-
-
-def write_run(run):
-    tmp = APPLY_RUN.with_suffix(".tmp")
-    tmp.write_text(json.dumps(run, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, APPLY_RUN)
-
-
-def run_log(run, s):
-    with open(run["logfile"], "a", encoding="utf-8") as f:
-        f.write(s.rstrip("\n") + "\n")
+def policies_digest(pols):
+    """policies の要約（aws/apply.sh と同じ計算）。CodeBuild が組み立てた内容と、確認画面の内容を比べるのに使う。"""
+    return hashlib.sha256(json.dumps(pols, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def deploy_target():
-    """deploy.sh が実際に使う値（GATEWAY_DIR の .env と今の AWS 認証情報）と、画面の接続先との食い違い。"""
-    env = read_env_file(GATEWAY_DIR / ".env")
-    m = re.fullmatch(r"https://cognito-idp\.([a-z0-9-]+)\.amazonaws\.com/([\w-]+)", env.get("OIDC_ISSUER", "").rstrip("/"))
-    try:
-        account = str(aws("sts", "get-caller-identity").get("Account") or "")
-    except Fail:
-        account = ""
-    t = {"dir": str(GATEWAY_DIR), "account": account, "hostname": env.get("GATEWAY_HOSTNAME") or "",
-         "pool": m.group(2) if m else "", "region": m.group(1) if m else "",
-         "bedrockRegion": env.get("BEDROCK_REGION") or ""}
+    """反映先。CodeBuild は、これと .env（Secrets Manager）が食い違えば deploy.sh を実行しない。"""
+    t = {"account": ACCOUNT, "hostname": urllib.parse.urlsplit(GW).netloc, "pool": POOL_ID, "region": REGION,
+         "project": APPLY_PROJECT}
     problems = []
-    gw_host = urllib.parse.urlsplit(GW).netloc
-    if t["hostname"] != gw_host:
-        problems.append(f"画面の接続先 {gw_host} と、.env の GATEWAY_HOSTNAME（{t['hostname'] or 'なし'}）が違います")
-    if t["pool"] != POOL_ID:
-        problems.append(f"画面のユーザープール {POOL_ID} と、.env の OIDC_ISSUER のプール（{t['pool'] or '読めません'}）が違います")
-    if t["region"] != REGION:
-        problems.append(f"画面のリージョン {REGION} と、.env の OIDC_ISSUER のリージョン（{t['region'] or '読めません'}）が違います")
-    if not account:
-        problems.append("AWS アカウントを確かめられません（aws sso login と AWS_PROFILE を確認）")
-    elif ACCOUNT and account != ACCOUNT:
-        problems.append(f"管理画面を起動したときの AWS アカウント {ACCOUNT} と、今のアカウント {account} が違います")
+    if not APPLY_PROJECT:
+        problems.append("反映に使う CodeBuild のプロジェクト（APPLY_PROJECT）が設定されていません")
+    if not ACCOUNT:
+        problems.append("AWS アカウントを確かめられません")
     t["problems"] = problems
     return t
 
 
-TARGET_KEYS = ("dir", "account", "hostname", "pool", "region")
-
-
-def finish_run(run):
-    """deploy.sh の終了コードとテンプレートを確かめ、反映の結果を記録する。"""
-    ok = False
-    try:
-        rc = int(APPLY_RC.read_text(encoding="utf-8").strip())
-    except (FileNotFoundError, ValueError):
-        rc = None
-    if run.get("phase") != "deploy":
-        run_log(run, "NG: 検査の途中で管理画面が止まりました。deploy.sh は実行していません。もう一度反映してください")
-    elif rc is None:
-        run_log(run, "NG: deploy.sh の終了コードが分かりません（途中で止められた可能性があります）。"
-                     "ログと AWS の状態を確かめ、もう一度反映してください")
-    elif rc != 0:
-        run_log(run, f"NG: deploy.sh が終了コード {rc} で止まりました。ログを確認して直し、もう一度反映してください")
-    else:
-        try:
-            cur = template_etag()
-        except Fail:
-            cur = None
-        if cur != run["etag"]:
-            run_log(run, "NG: 反映の途中で gateway.yaml.template が書き換えられたため、どちらの内容が反映されたか分かりません。"
-                         "内容を確かめ、もう一度反映してください")
-        else:
-            st = load_state()
-            st["deployed_policies"] = run["policies"]
-            st["deployed_at"] = now_iso()
-            save_state(st)
-            run_log(run, "OK: 反映が終わりました。利用者には次のトークン更新（最大1時間）で届きます")
-            ok = True
-    run["result"] = "ok" if ok else "ng"
-    run["finished"] = now_iso()
-    write_run(run)
-    audit("apply", "deploy.sh", ok, {"log": run["logfile"], "rc": rc, "target": run.get("target")})
+TARGET_KEYS = ("account", "hostname", "pool", "region", "project")
+BUILD_DONE = {"SUCCEEDED": "ok", "FAILED": "ng", "FAULT": "ng", "STOPPED": "ng", "TIMED_OUT": "ng"}
+BUILD_JA = {"FAILED": "失敗", "FAULT": "CodeBuild の障害", "STOPPED": "途中で止められた", "TIMED_OUT": "時間切れ"}
 
 
 class Job:
-    """反映の実行状態。出力はログファイルに直接書き、画面はそれを読む
-    （管理画面を止めても deploy.sh が出力先を失って止まらないようにするため）。
-    実行の記録は apply.json に残すので、管理画面を再起動しても、続いている反映とその結果が分かる。"""
+    """反映の実行状態。実行の記録は S3 の apply.json に残し、経過は CodeBuild のログ（CloudWatch Logs）から読む。
+    管理画面が止まっても CodeBuild は続き、管理画面を起動し直しても、記録から続きと結果が分かる。"""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.state = "idle"  # idle / running / ok / ng
-        self.started = None
-        self.finished = None
-        self.logfile = None
-        self.fd = None  # この管理画面が反映を実行している間だけ、ロックのファイル記述子を持つ
+        self.run = None         # apply.json の中身。まだ一度も反映していなければ None
+        self.loaded = False
+        self.lines = []         # CodeBuild のログ（読んだところまで）
+        self.token = None       # get-log-events の続きの位置
+        self.logs_done = False  # 終わったビルドのログを最後まで読んだ
+        self.checked = 0.0      # 最後に CodeBuild に問い合わせた時刻
 
-    def log(self, s):
-        with open(self.logfile, "a", encoding="utf-8") as f:
-            f.write(s.rstrip("\n") + "\n")
+    def _reset_logs(self):
+        self.lines, self.token, self.logs_done, self.checked = [], None, False, 0.0
 
-    def sync(self):
-        """自分が実行していないときは、記録とロックから状態を作る（self.lock の中で呼ぶ）。"""
-        if self.fd is not None:
+    def _load(self):
+        if not self.loaded:
+            run, _ = s3_json(APPLY_KEY)
+            self.run = run or None
+            self.loaded = True
+
+    def _save(self):
+        s3_put(APPLY_KEY, json.dumps(self.run, ensure_ascii=False, indent=1), ctype="application/json")
+
+    def _read_logs(self):
+        ref = (self.run or {}).get("logs")
+        if not ref or self.logs_done:
             return
-        run = read_run()
-        if not run:
+        for _ in range(200):
+            args = ["logs", "get-log-events", "--log-group-name", ref[0], "--log-stream-name", ref[1], "--start-from-head"]
+            if self.token:
+                args += ["--next-token", self.token]
+            try:
+                r = aws(*args)
+            except Fail as e:
+                if "ResourceNotFoundException" in str(e):
+                    return  # ログがまだできていない
+                raise
+            for ev in r.get("events") or []:
+                self.lines += str(ev.get("message", "")).rstrip("\n").split("\n")
+            nxt = r.get("nextForwardToken")
+            if not nxt or nxt == self.token:
+                return
+            self.token = nxt
+
+    def refresh(self, force=False):
+        """（self.lock の中で呼ぶ）CodeBuild の状態とログを読み進める。問い合わせは3秒に1回まで。"""
+        self._load()
+        run = self.run
+        if not run or not run.get("build"):
             return
-        self.started, self.finished = run.get("started"), run.get("finished")
-        self.logfile = Path(run["logfile"]) if run.get("logfile") else None
         if run.get("result"):
-            self.state = run["result"]
+            if not self.logs_done:  # 起動し直したあと、終わった反映のログを一度だけ読む
+                self._read_logs()
+                self.logs_done = True
             return
-        fd = lock_apply()
-        if fd is None:
-            self.state = "running"  # 前の管理画面が始めた deploy.sh が続いている
+        if not force and time.time() - self.checked < 3:
             return
-        try:
-            finish_run(run)  # 途中で止まった管理画面の反映。終了コードを確かめて記録する
-        finally:
-            os.close(fd)
-        self.state, self.finished = run["result"], run["finished"]
+        self.checked = time.time()
+        builds = aws("codebuild", "batch-get-builds", "--ids", run["build"]).get("builds") or []
+        if not builds:
+            self._finish("ng", "NOT_FOUND")
+            return
+        b = builds[0]
+        logs = b.get("logs") or {}
+        if logs.get("groupName") and logs.get("streamName") and not run.get("logs"):
+            run["logs"] = [logs["groupName"], logs["streamName"]]
+            self._save()
+        self._read_logs()
+        status = b.get("buildStatus")
+        if status in BUILD_DONE:
+            self._read_logs()
+            self.logs_done = True
+            self._finish(BUILD_DONE[status], status)
+
+    def _finish(self, result, status):
+        run = self.run
+        run["result"], run["finished"], run["status"] = result, now_iso(), status
+        if result == "ok":
+            try:
+                def put(st):
+                    st["deployed_policies"] = run["policies"]
+                    st["deployed_at"] = run["finished"]
+                update_state(put)
+                run["tail"] = ["OK: 反映が終わりました。利用者には次のトークン更新（最大1時間）で届きます"]
+            except Fail as e:
+                run["result"] = "ng"
+                run["tail"] = [f"NG: deploy.sh は終わりましたが、反映の記録を残せませんでした（{e}）。もう一度反映してください"]
+        elif status == "NOT_FOUND":
+            run["tail"] = [f"NG: CodeBuild のビルド {run['build']} が見つかりません。もう一度反映してください"]
+        else:
+            run["tail"] = [f"NG: 反映が{BUILD_JA.get(status, status)}で終わりました。利用者の設定は前のままです。"
+                           "上のログの NG の行やエラーを見て直し、もう一度反映してください"]
+        self._save()
+        audit("apply", APPLY_PROJECT, run["result"] == "ok",
+              {"build": run["build"], "status": status, "version": run.get("version"), "target": run.get("target")},
+              by=run.get("by"))
+
+    def state(self):
+        if not self.run:
+            return "idle"
+        return self.run.get("result") or "running"
 
     def busy(self):
         with self.lock:
-            self.sync()
-            return self.state == "running"
+            self.refresh()
+            return self.state() == "running"
 
     def snapshot(self, since):
         with self.lock:
-            self.sync()
-            st = {"state": self.state, "started": self.started, "finished": self.finished,
-                  "logfile": str(self.logfile) if self.logfile else None}
-        lines = []
-        if self.logfile and self.logfile.exists():
-            lines = self.logfile.read_text(encoding="utf-8", errors="replace").splitlines()
-        st["lines"] = lines[since:]
-        st["next"] = len(lines)
-        return st
+            self.refresh()
+            run = self.run or {}
+            lines = list(run.get("head") or []) + self.lines + list(run.get("tail") or [])
+            return {"state": self.state(), "started": run.get("started"), "finished": run.get("finished"),
+                    "build": run.get("build"), "by": run.get("by"), "lines": lines[since:], "next": len(lines)}
 
 
 JOB = Job()
 
 
-def run_step(title, cmd, env=None):
-    JOB.log(f"$ {title}")
-    with open(JOB.logfile, "a", encoding="utf-8") as out:
-        p = subprocess.Popen(cmd, cwd=str(GATEWAY_DIR), env=env, stdout=out, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL, start_new_session=True)
-        return p.wait()
-
-
-def apply_worker(run):
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            out = os.path.join(td, "gw-check.yaml")
-            env = dict(os.environ, OUT=out)
-            # 手順2-10と同じ方法で gateway.yaml を組み立てて検査する
-            rc = run_step("stamp-config.sh（.env の値で gateway.yaml を組み立てる）",
-                          ["bash", "-c", 'set -a; . ./.env; set +a; PUBLIC_URL="https://${GATEWAY_HOSTNAME}" '
-                                         'AWS_REGION="${BEDROCK_REGION}" ./scripts/stamp-config.sh'], env)
-            if rc != 0:
-                JOB.log(f"NG: stamp-config.sh が終了コード {rc} で止まりました。デプロイしていません")
-                return
-            d = yaml.safe_load(Path(out).read_text(encoding="utf-8"))
-            pols = (d.get("managed") or {}).get("policies") or []
-            ids = [m.get("id") for m in d.get("models") or []]
-            ng, warn = validate_policies(pols, ids)
-            for w in warn:
-                JOB.log(f"注意: {w}")
-            if ng:
-                for x in ng:
-                    JOB.log(f"NG: {x}")
-                JOB.log("NG: 検査に通らないためデプロイしていません")
-                return
-            if pols != run["policies"] or template_etag() != run["etag"]:
-                JOB.log("NG: 確認した後で gateway.yaml.template が変わりました。画面を読み込み直し、もう一度反映してください")
-                return
-            JOB.log("OK: 組み立てた gateway.yaml の policies を検査しました（確認画面の内容と同じです）")
-        run["phase"] = "deploy"
-        write_run(run)
-        try:
-            APPLY_RC.unlink()
-        except FileNotFoundError:
-            pass
-        # ロックは deploy.sh を包む bash に渡す。管理画面が止まっても、deploy.sh が終わるまで二重に反映させない。
-        # deploy.sh 自身には渡さない（残り続ける子プロセスがロックを持ち続けないように）
-        fd = JOB.fd
-        JOB.log("$ ./scripts/deploy.sh")
-        with open(JOB.logfile, "a", encoding="utf-8") as outf:
-            p = subprocess.Popen(["bash", "-c", f'./scripts/deploy.sh {fd}>&-; rc=$?; echo "$rc" > "$APPLY_RC"; exit "$rc"'],
-                                 cwd=str(GATEWAY_DIR), env=dict(os.environ, APPLY_RC=str(APPLY_RC)),
-                                 stdout=outf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                 start_new_session=True, pass_fds=(fd,))
-            p.wait()
-    except Exception as e:  # noqa: BLE001
-        JOB.log(f"NG: 予期しないエラー: {e}")
-    finally:
-        with JOB.lock:
-            try:
-                if run.get("phase") == "deploy":
-                    finish_run(run)
-                else:
-                    run["result"], run["finished"] = "ng", now_iso()
-                    write_run(run)
-                    audit("apply", "deploy.sh", False, {"log": run["logfile"], "phase": "check"})
-            finally:
-                JOB.state = run.get("result") or "ng"
-                JOB.finished = run.get("finished") or now_iso()
-                os.close(JOB.fd)
-                JOB.fd = None
-
-
 def start_apply(b):
-    """確認画面で見た内容（テンプレートの etag と反映先）のまま反映する。違っていれば始めない。"""
+    """確認画面で見た内容（テンプレートの etag と反映先）のまま、CodeBuild で反映を始める。違っていれば始めない。"""
     etag, seen = b.get("etag"), b.get("target")
     if not isinstance(seen, dict):
         seen = {}
-    if not (GATEWAY_DIR / "scripts" / "deploy.sh").exists():
-        raise Fail(f"{GATEWAY_DIR}/scripts/deploy.sh がありません", 500)
     with LOCK:
-        text, doc = read_template()
+        text, doc, _, ver = read_template_obj()
         if not isinstance(etag, str) or hashlib.sha256(text.encode()).hexdigest() != etag:
             raise Fail("確認画面を開いた後で、保存済みのモデル設定が変わりました。画面を読み込み直し、内容を確かめてから反映してください", 409)
+        if not ver:
+            raise Fail(f"s3://{BUCKET} のバージョン管理が有効ではないため、反映する版を決められません", 500)
         pols = (doc.get("managed") or {}).get("policies") or []
         ng, _ = validate_policies(pols, [m["id"] for m in catalog(doc)])
         if ng:
             raise Fail("テンプレートの policies に問題があるため反映できません: " + " / ".join(ng))
         t = deploy_target()
         if t["problems"]:
-            raise Fail("反映先が画面の接続先と一致しないため、反映しません: " + " / ".join(t["problems"]), 409)
+            raise Fail("反映できません: " + " / ".join(t["problems"]), 409)
         if any(seen.get(k) != t[k] for k in TARGET_KEYS):
             raise Fail("確認画面を開いた後で反映先が変わりました。画面を読み込み直し、反映先を確かめてください", 409)
         with JOB.lock:
-            JOB.sync()
-            if JOB.state == "running":
-                raise Fail("反映（deploy.sh）を実行中です。終わるまで待ってください", 409)
-            fd = lock_apply()
-            if fd is None:
-                raise Fail("別の管理画面から反映（deploy.sh）を実行中です。終わるまで待ってください", 409)
-            (DATA / "logs").mkdir(parents=True, exist_ok=True)
-            logfile = DATA / "logs" / f"deploy-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
-            run = {"started": now_iso(), "finished": None, "result": None, "phase": "check", "logfile": str(logfile),
-                   "etag": etag, "policies": pols, "target": {k: t[k] for k in TARGET_KEYS}}
-            write_run(run)
-            JOB.fd, JOB.state, JOB.started, JOB.finished, JOB.logfile = fd, "running", run["started"], None, logfile
-    JOB.log(f"反映先: {t['dir']}（AWS アカウント {t['account']}、{t['hostname']}、ユーザープール {t['pool']}、リージョン {t['region']}）")
-    audit("apply.start", "deploy.sh", True, {"target": run["target"], "etag": etag})
-    threading.Thread(target=apply_worker, args=(run,), daemon=True).start()
+            JOB.refresh(force=True)
+            if JOB.state() == "running":
+                raise Fail("反映を実行中です。終わるまで待ってください", 409)
+            env = {"TEMPLATE_BUCKET": BUCKET, "TEMPLATE_KEY": TEMPLATE_KEY, "TEMPLATE_VERSION": ver,
+                   "EXPECT_ACCOUNT": t["account"], "EXPECT_HOSTNAME": t["hostname"], "EXPECT_POOL": t["pool"],
+                   "EXPECT_REGION": t["region"], "EXPECT_POLICIES_SHA256": policies_digest(pols)}
+            req = {"projectName": APPLY_PROJECT,
+                   "environmentVariablesOverride": [{"name": k, "value": v, "type": "PLAINTEXT"} for k, v in env.items()]}
+            build = (aws("codebuild", "start-build", "--cli-input-json", json.dumps(req)).get("build") or {}).get("id")
+            if not build:
+                raise Fail("CodeBuild のビルドを始められませんでした", 502)
+            JOB.run = {"build": build, "started": now_iso(), "finished": None, "result": None, "etag": etag,
+                       "version": ver, "policies": pols, "target": {k: t[k] for k in TARGET_KEYS},
+                       "by": getattr(CTX, "user", None),
+                       "head": [f"反映先: AWS アカウント {t['account']}、{t['hostname']}、ユーザープール {t['pool']}、リージョン {t['region']}",
+                                f"CodeBuild（{APPLY_PROJECT}）で反映を始めました。ビルド ID: {build}"],
+                       "tail": []}
+            JOB.loaded = True
+            JOB._reset_logs()
+            JOB._save()
+    audit("apply.start", APPLY_PROJECT, True, {"build": build, "version": ver, "target": JOB.run["target"], "etag": etag})
 
 
 # ---------------------------------------------------------------- API の処理
@@ -1099,9 +1085,9 @@ def api_delete_tag(name):
         if members:
             raise Fail(f"{t['label']} には {len(members)} 人が所属しています。先にユーザーの所属を変更してください")
         # 過去の利用額を部署ごとに集計するとき、削除した部署がどの部署の下にあったか分かるように残す
-        st = load_state()
-        st.setdefault("tag_archive", {})[name] = {"label": t["label"], "parent": t["parent"], "deleted": now_iso()}
-        save_state(st)
+        def keep(st):
+            st.setdefault("tag_archive", {})[name] = {"label": t["label"], "parent": t["parent"], "deleted": now_iso()}
+        update_state(keep)
         cognito("delete-group", "--group-name", name)
         audit("tag.delete", name, True, {"label": t["label"], "parent": t["parent"]})
         try:
@@ -1470,16 +1456,203 @@ def api_report(q):
 
 
 def api_status():
-    st = {"pool": POOL_ID, "gw": GW, "region": REGION, "gatewayDir": str(GATEWAY_DIR),
-          "template": TEMPLATE.exists(), "adminSecret": ADMIN_SECRET_ID, "allowedDomains": ALLOWED_DOMAINS,
-          "dataDir": str(DATA)}
-    return st
+    return {"pool": POOL_ID, "gw": GW, "region": REGION, "account": ACCOUNT, "bucket": BUCKET,
+            "applyProject": APPLY_PROJECT, "adminSecret": ADMIN_SECRET_ID, "allowedDomains": ALLOWED_DOMAINS,
+            "user": getattr(CTX, "user", None)}
+
+
+# ---------------------------------------------------------------- ログイン（Cognito の OIDC 認可コードフロー）
+# ID トークンは、TLS でトークンエンドポイントから直接受け取り、クライアントシークレットで認証しているので、
+# 署名の検証は省く（OpenID Connect Core 1.0 の 3.1.3.7）。iss・aud・exp・nonce などは確かめる。
+OIDC = {}            # 発行者の設定（/.well-known/openid-configuration）
+PENDING = {}         # state → ログインの途中の情報（10分で捨てる）
+SESSIONS = {}        # セッション ID → ログイン中の人
+AUTH_LOCK = threading.Lock()
+LOGIN_TTL = 600
+
+
+class Denied(Exception):
+    """ログインは通ったが、管理画面を使う権限がない（画面に理由を出す）。"""
+
+
+def secure():
+    return CONSOLE_URL.startswith("https://")
+
+
+def cookie_name(base):
+    # https では __Host- を付け、ほかのサイト・サブドメインから上書きされないようにする
+    return f"__Host-{base}" if secure() else base
+
+
+def cookie(base, value, max_age=None):
+    c = f"{cookie_name(base)}={value}; Path=/; HttpOnly; SameSite=Lax"
+    if secure():
+        c += "; Secure"
+    if max_age is not None:
+        c += f"; Max-Age={max_age}"
+    return c
+
+
+def http_json(url, data=None, headers=None, timeout=15):
+    if check_url("発行者の URL", url, path_ok=True):
+        raise Fail(f"発行者の URL が正しくありません: {url}", 500)
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:300]
+        raise Fail(f"{urllib.parse.urlsplit(url).netloc} が HTTP {e.code} を返しました: {body}", 502)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise Fail(f"{urllib.parse.urlsplit(url).netloc} に接続できません: {getattr(e, 'reason', e)}", 502)
+
+
+def oidc():
+    if not OIDC:
+        d = http_json(OIDC_ISSUER + "/.well-known/openid-configuration")
+        if d.get("issuer", "").rstrip("/") != OIDC_ISSUER:
+            raise Fail(f"発行者の設定の issuer（{d.get('issuer')}）が OIDC_ISSUER（{OIDC_ISSUER}）と違います", 500)
+        for k in ("authorization_endpoint", "token_endpoint"):
+            if not d.get(k) or check_url(k, d[k], path_ok=True):
+                raise Fail(f"発行者の設定の {k} が正しくありません", 500)
+        OIDC.update(d)
+    return OIDC
+
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def jwt_claims(tok):
+    try:
+        part = tok.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError, AttributeError):
+        raise Fail("ID トークンを読めません", 502)
+
+
+def redirect_uri():
+    return CONSOLE_URL + "/oauth/callback"
+
+
+def begin_login(nxt):
+    state, nonce, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(24), secrets.token_urlsafe(48)
+    now = time.time()
+    with AUTH_LOCK:
+        for k in [k for k, v in PENDING.items() if v["at"] < now - LOGIN_TTL]:
+            del PENDING[k]
+        if len(PENDING) > 1000:
+            raise Fail("ログインの途中の人が多すぎます。しばらく待ってからやり直してください", 429)
+        PENDING[state] = {"at": now, "nonce": nonce, "verifier": verifier, "next": nxt}
+    q = {"response_type": "code", "client_id": CLIENT_ID, "redirect_uri": redirect_uri(),
+         "scope": "openid email profile", "state": state, "nonce": nonce,
+         "code_challenge": b64url(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256"}
+    return oidc()["authorization_endpoint"] + "?" + urllib.parse.urlencode(q), state
+
+
+def finish_login(code, state, browser_state):
+    with AUTH_LOCK:
+        p = PENDING.pop(state, None) if isinstance(state, str) else None
+    if not p or p["at"] < time.time() - LOGIN_TTL:
+        raise Fail("ログインの有効期限が切れたか、正しくありません。もう一度ログインしてください", 400)
+    # ログインを始めたブラウザと、戻ってきたブラウザが同じか（別の人のログインを押し付けられないように）
+    if not browser_state or not hmac.compare_digest(browser_state, state):
+        raise Fail("ログインを始めたブラウザと違います。もう一度ログインしてください", 400)
+    form = urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "client_id": CLIENT_ID,
+                                   "redirect_uri": redirect_uri(), "code_verifier": p["verifier"]}).encode()
+    basic = base64.b64encode(f"{urllib.parse.quote(CLIENT_ID)}:{urllib.parse.quote(CLIENT_SECRET or '')}".encode()).decode()
+    tok = http_json(oidc()["token_endpoint"], data=form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Authorization": f"Basic {basic}"})
+    c = jwt_claims(tok.get("id_token") or "")
+    aud = c.get("aud")
+    if str(c.get("iss", "")).rstrip("/") != OIDC_ISSUER:
+        raise Fail("ID トークンの発行者が違います", 502)
+    if (aud if isinstance(aud, list) else [aud]).count(CLIENT_ID) != 1:
+        raise Fail("ID トークンの宛先が違います", 502)
+    if not isinstance(c.get("exp"), (int, float)) or c["exp"] < time.time() - 60:
+        raise Fail("ID トークンの有効期限が切れています。もう一度ログインしてください", 400)
+    if c.get("nonce") != p["nonce"]:
+        raise Fail("ID トークンの nonce が違います", 502)
+    if c.get("token_use", "id") != "id":
+        raise Fail("ID トークンではありません", 502)
+    email = c.get("email")
+    if not email or c.get("email_verified") not in (True, "true"):
+        raise Denied("メールアドレスが確認済みではないため、ログインできません。")
+    username = c.get("cognito:username") or c.get("sub")
+    groups = c.get("cognito:groups") or []
+    allowed = admin_groups(read_template()[1])
+    if not allowed:
+        raise Denied("gateway.yaml.template の admin.admin_groups が空のため、誰も管理画面を使えません。")
+    if not set(groups) & set(allowed):
+        raise Denied(f"{email} は管理者グループ（{', '.join(allowed)}）に入っていないため、管理画面を使えません。")
+    sid = secrets.token_urlsafe(32)
+    now = time.time()
+    with AUTH_LOCK:
+        for k in [k for k, v in SESSIONS.items() if v["exp"] < now]:
+            del SESSIONS[k]
+        SESSIONS[sid] = {"email": email, "username": username, "exp": now + SESSION_HOURS * 3600, "checked": now}
+    audit("login", email, True, by=email)
+    return sid, p["next"]
+
+
+def still_admin(s):
+    """Cognito で、まだ有効で、まだ管理者グループに入っているか確かめる。分からないとき（AWS の失敗）は None。"""
+    try:
+        u = cognito("admin-get-user", "--username", s["username"])
+        if not u.get("Enabled", True):
+            return False
+        gs = [g["GroupName"] for g in cognito("admin-list-groups-for-user", "--username", s["username"]).get("Groups", [])]
+        return bool(set(gs) & set(admin_groups(read_template()[1])))
+    except Fail as e:
+        if "UserNotFoundException" in str(e):
+            return False
+        return None
+
+
+def session_of(sid):
+    if not sid:
+        return None
+    now = time.time()
+    with AUTH_LOCK:
+        s = SESSIONS.get(sid)
+        if not s or s["exp"] < now:
+            SESSIONS.pop(sid, None)
+            return None
+        due = now - s["checked"] >= RECHECK_MINUTES * 60
+    if due:
+        ok = still_admin(s)
+        with AUTH_LOCK:
+            if ok is False:
+                SESSIONS.pop(sid, None)
+                audit("session.revoke", s["email"], True, {"reason": "無効化されたか、管理者グループから外れた"}, by=s["email"])
+                return None
+            if ok:
+                s["checked"] = now
+    return s
+
+
+def logout_url():
+    ep = OIDC.get("end_session_endpoint")
+    if not ep:
+        a = urllib.parse.urlsplit(oidc()["authorization_endpoint"])
+        ep = f"{a.scheme}://{a.netloc}/logout"  # Cognito のマネージドログインのログアウト
+    return ep + "?" + urllib.parse.urlencode({"client_id": CLIENT_ID, "logout_uri": CONSOLE_URL + "/logged-out"})
+
+
+def page(title, *paras, link=None):
+    esc = lambda x: (x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+    body = "".join(f"<p>{esc(p)}</p>" for p in paras)
+    if link:
+        body += f'<p><a href="{esc(link[0])}">{esc(link[1])}</a></p>'
+    return ('<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>{esc(title)}</title><link rel="stylesheet" href="/style.css"></head>'
+            f'<body class="plain"><main class="plainbox"><h1>{esc(title)}</h1>{body}</main></body></html>')
 
 
 # ---------------------------------------------------------------- HTTP サーバー
-TOKEN = secrets.token_urlsafe(32)
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+PUBLIC_STATIC = {"/style.css"}  # ログインの前の画面（ログアウト後など）でも使う
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1496,14 +1669,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
+        if secure():
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         for k, v in (extra or {}).items():
-            self.send_header(k, v)
+            if isinstance(v, list):
+                for x in v:
+                    self.send_header(k, x)
+            else:
+                self.send_header(k, v)
 
-    def send_json(self, code, obj):
+    def send_json(self, code, obj, extra=None):
         b = json.dumps(obj, ensure_ascii=False).encode()
-        self._hdrs(code, "application/json; charset=utf-8", {"Content-Length": str(len(b))})
+        self._hdrs(code, "application/json; charset=utf-8", dict(extra or {}, **{"Content-Length": str(len(b))}))
         self.end_headers()
         self.wfile.write(b)
 
@@ -1513,45 +1692,88 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def host_ok(self):
-        return self.headers.get("Host") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+    def send_page(self, code, html, extra=None):
+        b = html.encode()
+        self._hdrs(code, "text/html; charset=utf-8", dict(extra or {}, **{"Content-Length": str(len(b))}))
+        self.end_headers()
+        self.wfile.write(b)
 
-    def authed(self):
+    def redirect(self, loc, cookies=None):
+        self._hdrs(302, "text/plain", {"Location": loc, "Set-Cookie": cookies or [], "Content-Length": "0"})
+        self.end_headers()
+
+    def host_ok(self):
+        return self.headers.get("Host") == urllib.parse.urlsplit(CONSOLE_URL).netloc
+
+    def cookie(self, base):
+        name = cookie_name(base)
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "acs" and hmac.compare_digest(v, TOKEN):
-                return True
-        return False
+            if k == name:
+                return v
+        return None
+
+    def static(self, path):
+        name = "index.html" if path == "/" else path.lstrip("/")
+        f = (STATIC / name).resolve()
+        if STATIC.resolve() not in f.parents or not f.is_file():
+            return self.send_text(404, "not found")
+        b = f.read_bytes()
+        self._hdrs(200, MIME.get(f.suffix, "application/octet-stream"), {"Content-Length": str(len(b))})
+        self.end_headers()
+        self.wfile.write(b)
 
     def route(self, method):
-        if not self.host_ok():
-            return self.send_text(421, "Host が正しくありません")
         u = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(u.query)
         path = u.path
-        if method == "GET" and path == "/" and "t" in q:
-            if hmac.compare_digest(q["t"][0], TOKEN):
-                self._hdrs(303, "text/plain", {"Location": "/",
-                                               "Set-Cookie": f"acs={TOKEN}; HttpOnly; SameSite=Strict; Path=/"})
-                self.end_headers()
-                return
-            return self.send_text(403, "URL のトークンが違います。起動時に表示された URL を開いてください")
-        if not self.authed():
-            return self.send_text(403, "起動時に表示された URL（?t= 付き）を開いてください")
+        # ロードバランサーのヘルスチェック（Host はタスクの IP になる）
+        if path == "/healthz" and method == "GET":
+            return self.send_text(200, "ok")
+        if not self.host_ok():
+            return self.send_text(421, "Host が正しくありません")
+        CTX.user = None
+        if method == "GET" and path == "/login":
+            nxt = (q.get("next") or ["/"])[0]
+            if not nxt.startswith("/") or nxt.startswith("//"):
+                nxt = "/"
+            try:
+                loc, state = begin_login(nxt)
+            except Fail as e:
+                return self.send_page(e.status, page("ログインできません", str(e)))
+            return self.redirect(loc, [cookie("acs_login", state, LOGIN_TTL)])
+        if method == "GET" and path == "/oauth/callback":
+            clear = cookie("acs_login", "", 0)
+            if "error" in q:
+                return self.send_page(403, page("ログインできませんでした", (q.get("error_description") or q["error"])[0],
+                                                link=("/login", "もう一度ログインする")), {"Set-Cookie": clear})
+            try:
+                sid, nxt = finish_login((q.get("code") or [""])[0], (q.get("state") or [""])[0], self.cookie("acs_login"))
+            except Denied as e:
+                audit("login", None, False, {"reason": str(e)})
+                return self.send_page(403, page("権限がありません", str(e), "管理画面を使うには、管理者に管理者グループへ入れてもらってください。",
+                                                link=(logout_url(), "別のアカウントでログインする")), {"Set-Cookie": clear})
+            except Fail as e:
+                return self.send_page(e.status, page("ログインできませんでした", str(e), link=("/login", "もう一度ログインする")),
+                                      {"Set-Cookie": clear})
+            return self.redirect(nxt, [clear, cookie("acs", sid, int(SESSION_HOURS * 3600))])
+        if method == "GET" and path == "/logged-out":
+            return self.send_page(200, page("ログアウトしました", "管理画面からログアウトしました。", link=("/login", "もう一度ログインする")))
+        if method == "GET" and path in PUBLIC_STATIC:
+            return self.static(path)
+        s = session_of(self.cookie("acs"))
+        if not s:
+            if path.startswith("/api/"):
+                return self.send_json(401, {"error": "ログインが切れました。もう一度ログインしてください", "login": True})
+            nxt = path if method == "GET" and path == "/" else "/"
+            return self.redirect("/login?" + urllib.parse.urlencode({"next": nxt}))
+        CTX.user = s["email"]
         if method == "GET" and not path.startswith("/api/"):
-            name = "index.html" if path == "/" else path.lstrip("/")
-            f = (STATIC / name).resolve()
-            if STATIC.resolve() not in f.parents or not f.is_file():
-                return self.send_text(404, "not found")
-            b = f.read_bytes()
-            self._hdrs(200, MIME.get(f.suffix, "application/octet-stream"), {"Content-Length": str(len(b))})
-            self.end_headers()
-            self.wfile.write(b)
-            return
+            return self.static(path)
         body = {}
         if method != "GET":
             origin = self.headers.get("Origin")
-            if self.headers.get("X-Console") != "1" or (origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}")):
+            if self.headers.get("X-Console") != "1" or (origin and origin != CONSOLE_URL):
                 return self.send_text(403, "画面以外からの変更は受け付けません")
             n = int(self.headers.get("Content-Length") or 0)
             if n > 1_000_000:
@@ -1565,6 +1787,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(400, {"error": "JSON が正しくありません"})
                 if not isinstance(body, dict):
                     return self.send_json(400, {"error": "JSON が正しくありません"})
+        if method == "POST" and path == "/api/logout":
+            with AUTH_LOCK:
+                SESSIONS.pop(self.cookie("acs"), None)
+            audit("logout", s["email"], True)
+            try:
+                url = logout_url()
+            except Fail:
+                url = "/logged-out"
+            return self.send_json(200, {"url": url}, {"Set-Cookie": cookie("acs", "", 0)})
         try:
             res = self.dispatch(method, path, q, body)
         except Fail as e:
@@ -1645,37 +1876,39 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    missing = [n for n, v in (("AWS_REGION", REGION), ("POOL_ID", POOL_ID), ("GW", GW)) if not v]
+    need = (("AWS_REGION", REGION), ("POOL_ID", POOL_ID), ("GW", GW), ("CONSOLE_URL", CONSOLE_URL),
+            ("CONSOLE_CLIENT_ID", CLIENT_ID), ("CONSOLE_BUCKET", BUCKET), ("APPLY_PROJECT", APPLY_PROJECT))
+    missing = [n for n, v in need if not v]
     if missing:
-        sys.exit("NG: 次の値が分かりません: " + ", ".join(missing) +
-                 f"\n  AWS_REGION を設定し、GATEWAY_DIR（今: {GATEWAY_DIR}）の .env を読めるようにするか、POOL_ID と GW を設定してください")
-    bad = check_gw_url(GW)
-    if bad:
-        sys.exit(f"NG: {bad}")
-    if not TEMPLATE.exists():
-        sys.exit(f"NG: {TEMPLATE} がありません。GATEWAY_DIR を設定してください")
-    global ACCOUNT
+        sys.exit("NG: 次の環境変数が設定されていません: " + ", ".join(missing))
+    for bad in (check_gw_url(GW), check_url("CONSOLE_URL", CONSOLE_URL), check_url("OIDC_ISSUER", OIDC_ISSUER, path_ok=True)):
+        if bad:
+            sys.exit(f"NG: {bad}")
+    global ACCOUNT, CLIENT_SECRET
     try:
         ACCOUNT = str(aws("sts", "get-caller-identity").get("Account") or "")
         load_admin_key()
+        c = cognito("describe-user-pool-client", "--client-id", CLIENT_ID).get("UserPoolClient") or {}
+        CLIENT_SECRET = c.get("ClientSecret")
+        if not CLIENT_SECRET:
+            raise Fail(f"Cognito のアプリケーションクライアント {CLIENT_ID} にシークレットがありません", 500)
+        _, doc = read_template()
+        if not admin_groups(doc):
+            print("注意: gateway.yaml.template の admin.admin_groups が空のため、誰もログインできません", flush=True)
     except Fail as e:
-        sys.exit(f"NG: {e}\n  aws sso login と AWS_PROFILE を確認してください")
-    DATA.mkdir(parents=True, exist_ok=True)
-    os.chmod(DATA, 0o700)
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        sys.exit(f"NG: {e}\n  タスクのロールの権限と、環境変数を確認してください")
+    srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     print(f"AWS アカウント: {ACCOUNT}  ユーザープール: {POOL_ID}  ゲートウェイ: {GW}  リージョン: {REGION}")
-    print(f"テンプレート: {TEMPLATE}")
-    for p in deploy_target()["problems"]:
-        print(f"注意: {p}。このままでは「反映」を実行できません")
-    if JOB.busy():
-        print(f"注意: 前に始めた反映（deploy.sh）が続いています。画面の「反映」で進み具合を確認できます（ログ: {JOB.logfile}）")
-    print("管理画面を開く URL（このターミナルを閉じると止まります。URL は他人に渡さない）:")
-    print(f"  http://127.0.0.1:{PORT}/?t={TOKEN}", flush=True)
+    print(f"テンプレート: s3://{BUCKET}/{TEMPLATE_KEY}  反映: CodeBuild {APPLY_PROJECT}")
+    try:
+        if JOB.busy():
+            print("注意: 前に始めた反映が続いています。画面の「反映」で進み具合を確認できます")
+    except Fail as e:
+        print(f"注意: 反映の状態を確かめられません: {e}")
+    print(f"管理画面: {CONSOLE_URL}/  （待ち受け {LISTEN}:{PORT}）", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        if JOB.state == "running":
-            print("注意: deploy.sh は実行中のまま残ります（ログ: %s）。管理画面をもう一度起動すると、続きと結果を確認できます" % JOB.logfile)
         print("終了しました")
 
 

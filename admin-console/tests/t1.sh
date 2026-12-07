@@ -2,7 +2,6 @@
 # 管理画面 API のテスト（up.sh 起動後に実行）
 T="$(cd "$(dirname "$0")" && pwd)"; cd "$T"
 B=http://127.0.0.1:18765; J=/tmp/ctest-cookies; rm -f $J
-URL=$(grep -o 'http://127.0.0.1:18765/?t=[A-Za-z0-9_-]*' console.out); TOK=${URL##*=}
 pass=0; failn=0
 ok() { if [ "$1" = "$2" ]; then pass=$((pass+1)); echo "PASS $3"; else failn=$((failn+1)); echo "FAIL $3 (want $2 got $1)"; fi; }
 code() { curl -s -o /tmp/ct.body -w '%{http_code}' "$@"; }
@@ -10,11 +9,17 @@ A() { local m=$1 p=$2; shift 2; code -b $J -X "$m" -H 'X-Console: 1' -H 'Content
 body() { cat /tmp/ct.body; echo; }
 jqb() { python3 -c "import json,sys; d=json.load(open('/tmp/ct.body')); print(eval(sys.argv[1]))" "$1"; }
 echo "== セキュリティ"
-ok "$(code $B/)" 403 "トークンなしは 403"
-ok "$(code "$B/?t=wrong")" 403 "誤ったトークンは 403"
-ok "$(code -c $J "$B/?t=$TOK")" 303 "正しいトークンで 303 とクッキー"
-grep -q "HttpOnly" <(curl -s -D - -o /dev/null "$B/?t=$TOK") && ok 1 1 "クッキーは HttpOnly" || ok 0 1 "クッキーは HttpOnly"
+ok "$(code $B/)" 302 "ログインしていなければ、ログインへ移る"
+grep -q "^Location: /login" <(curl -s -D - -o /dev/null $B/) && ok 1 1 "移る先は /login" || ok 0 1 "移る先は /login"
+ok "$(code $B/api/status)" 401 "ログインしていなければ API は 401"
+ok "$(code -b 'acs=wrong' $B/api/status)" 401 "知らないセッションは 401"
+ok "$(code $B/healthz)" 200 "ヘルスチェックはログインなしで返す"
+ok "$(code -H 'Host: 10.0.1.23:18765' $B/healthz)" 200 "ヘルスチェックは Host を問わない"
+ok "$(bash login.sh $J)" 200 "管理者グループの人はログインできる"
+grep -q "Claude ゲートウェイ管理画面" /tmp/ctest-login.body && ok 1 1 "ログイン後に画面が開く" || ok 0 1 "ログイン後に画面が開く"
+grep -q "#HttpOnly_127.0.0.1.*	acs	" $J && ok 1 1 "セッションのクッキーは HttpOnly" || ok 0 1 "セッションのクッキーは HttpOnly"
 ok "$(code -b $J $B/)" 200 "クッキーで画面"
+A GET status >/dev/null; ok "$(jqb 'd["user"]')" admin@example.co.jp "ログイン中の人"
 ok "$(code -b $J -H 'Host: evil.example:8765' $B/api/status)" 421 "Host 違いは 421（DNS rebinding 対策）"
 ok "$(code -b $J -X POST -H 'Content-Type: application/json' -d '{}' $B/api/limits)" 403 "X-Console なしの変更は 403"
 ok "$(code -b $J -X POST -H 'X-Console: 1' -H 'Origin: http://evil.example' -H 'Content-Type: application/json' -d '{}' $B/api/limits)" 403 "他 Origin の変更は 403"
@@ -86,6 +91,7 @@ ok "$(jqb '[(r["group"], r["cents"]) for r in d["rows"]]')" "[('claude-power', 1
 ok "$(A GET "report?by=actor&start=2026-10-01&end=2026-11-15")" 400 "31日超は 400"
 ok "$(A GET "report?by=bogus&start=$S&end=$E")" 400 "by 違いは 400"
 echo "== 監査ログ"
-grep -q '"action": "user.create"' data/audit.jsonl && ok 1 1 "監査ログに user.create" || ok 0 1 "監査ログに user.create"
-grep -q "$(cat /tmp/ctest-wkey)" data/audit.jsonl && ok leak noleak "監査ログにキーなし" || ok 1 1 "監査ログにキーなし"
+grep -q '"type": "audit".*"by": "admin@example.co.jp", "action": "user.create"' console.out && ok 1 1 "監査ログに user.create と操作した人" || ok 0 1 "監査ログに user.create と操作した人"
+grep -q "$(cat /tmp/ctest-wkey)" console.out && ok leak noleak "ログにキーなし" || ok 1 1 "ログにキーなし"
+grep -q "$(cat /tmp/ctest-client-secret)" console.out && ok leak noleak "ログにクライアントシークレットなし" || ok 1 1 "ログにクライアントシークレットなし"
 echo "== 結果: PASS $pass / FAIL $failn"

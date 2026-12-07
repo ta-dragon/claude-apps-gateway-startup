@@ -25,6 +25,8 @@ async function api(method, path, body) {
   const r = await fetch("/api/" + path, opt);
   let j = null;
   try { j = await r.json(); } catch { /* テキストの応答 */ }
+  // ログインが切れたら、ログインの画面へ移る（入力中の内容は残らない）
+  if (r.status === 401 && j && j.login) { location.assign("/login"); throw new Error(j.error); }
   if (!r.ok) throw new Error((j && j.error) || `HTTP ${r.status}`);
   return j;
 }
@@ -1436,7 +1438,7 @@ async function pollApply() {
   const box = $("#logBox");
   box.hidden = r.state === "idle";
   if (r.state === "running" || r.state === "ng") box.open = true;
-  $("#logPath").textContent = r.logfile ? `（${r.logfile}）` : "";
+  $("#logPath").textContent = r.build ? `（CodeBuild ${r.build}${r.by ? `、${r.by} が開始` : ""}）` : "";
   $("#applyState").textContent = { idle: "", running: "実行中です。10〜15分かかります…", ok: "", ng: "" }[r.state];
   $("#applyBtn").disabled = r.state === "running";
   // 反映が終わったときは、先に設定を読み直す（未反映の変更が残っているかで、下の案内を決めるため）
@@ -1459,7 +1461,7 @@ async function pollApply() {
 
 $("#applyBtn").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
-  // 確認画面に出すのは、deploy.sh が実際に使う反映先（GATEWAY_DIR の .env と今の AWS アカウント）
+  // 確認画面に出すのは、この画面の接続先。CodeBuild は、これと .env が食い違えば deploy.sh を実行しない
   const t = await guard(btn, () => api("GET", "apply/target"));
   if (!t) return;
   const pol = S.policies;
@@ -1468,22 +1470,22 @@ $("#applyBtn").addEventListener("click", async (e) => {
     h("dt", {}, "ホスト名"), h("dd", {}, t.hostname || "—"),
     h("dt", {}, "ユーザープール"), h("dd", {}, t.pool || "—"),
     h("dt", {}, "リージョン"), h("dd", {}, t.region || "—"),
-    h("dt", {}, "GATEWAY_DIR"), h("dd", {}, t.dir));
+    h("dt", {}, "実行する CodeBuild"), h("dd", {}, t.project || "—"));
   if (t.problems.length) {
     await confirmDlg("反映できません", h("div", {},
-      h("p", {}, "deploy.sh の反映先が、この画面の接続先と一致しません。管理画面の起動時の設定（GW・POOL_ID・AWS_REGION・GATEWAY_DIR・AWS_PROFILE）を確かめてください。"),
+      h("p", {}, "管理画面の設定に足りないものがあります。管理画面を置いたときの設定（aws/deploy-console.sh）を確かめてください。"),
       h("ul", {}, ...t.problems.map((x) => h("li", { class: "err" }, x))), target), "閉じる", { notice: true });
     return;
   }
   const changed = pol.deployed ? deployRows().filter((r) => r.changed) : [];
   const body = h("div", {}, target,
-    h("p", {}, "保存済みのモデル設定を、このゲートウェイの利用者全員に届けます。deploy.sh に10〜15分かかり、終わると各利用者の次のトークン更新（最大1時間）で効きます。反映が終わるまで、モデルは保存できません。"),
+    h("p", {}, "保存済みのモデル設定を、このゲートウェイの利用者全員に届けます。CodeBuild で deploy.sh を実行し、10〜15分かかります。終わると各利用者の次のトークン更新（最大1時間）で効きます。反映が終わるまで、モデルは保存できません。"),
     changed.length ? h("ul", { class: "changes" }, ...changed.map((r) => h("li", {}, h("span", { class: "strong" }, r.group === null ? "既定のモデル" : r.group), `: ${modelsText(r.before)} → ${modelsText(r.after)}`)))
       : h("ol", { class: "policies" }, ...pol.policies.map((p) => h("li", {}, policyLine(p)))));
   if (!(await confirmDlg("反映する", body, "反映する"))) return;
   await guard(btn, async () => {
     // 確認画面で見たテンプレート（etag）と反映先をそのまま送る。サーバーで違っていれば始めない
-    await api("POST", "apply", { etag: pol.etag, target: { dir: t.dir, account: t.account, hostname: t.hostname, pool: t.pool, region: t.region } });
+    await api("POST", "apply", { etag: pol.etag, target: { account: t.account, hostname: t.hostname, pool: t.pool, region: t.region, project: t.project } });
     applyNext = 0; $("#applyLog").textContent = "";
     await pollApply();
   }).catch(() => {});
@@ -1498,7 +1500,12 @@ api("GET", "status").then((s) => {
   $("#envGw").textContent = (s.gw || "").replace(/^https?:\/\//, "");
   $("#envPool").textContent = s.pool;
   $("#envRegion").textContent = s.region;
+  $("#whoami").textContent = s.user || "";
 }).catch((e) => showError(e.message));
+$("#logoutBtn").addEventListener("click", async (e) => {
+  const r = await guard(e.currentTarget, () => api("POST", "logout"));
+  if (r) location.assign(r.url);
+});
 // 反映の実行状態はどの画面にいても追う
 pollApply().catch(() => {});
 const first = location.hash.slice(1) === "models" ? "groups" : location.hash.slice(1);

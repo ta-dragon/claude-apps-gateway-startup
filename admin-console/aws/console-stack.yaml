@@ -1,0 +1,575 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  claude-apps-gateway の管理画面（admin-console）。ゲートウェイの社内向けロードバランサーに相乗りし
+  （ホスト名で振り分ける）、Cognito の管理者グループの人だけがログインできる。aws/deploy-console.sh から作る。
+
+Parameters:
+  GatewayName:
+    Type: String
+    Default: claude-gateway
+    Description: ゲートウェイの名前（.env の GATEWAY_NAME）
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: ゲートウェイの VPC
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: ゲートウェイの社内向けロードバランサーがある private サブネット（管理画面のタスクもここで動かす）
+  GatewayAlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: ゲートウェイのロードバランサーのセキュリティグループ（管理画面との行き来の許可を足す）
+  GatewayListenerArn:
+    Type: String
+    Description: ゲートウェイのロードバランサーの 443 番のリスナー。ここに管理画面のホスト名の振り分けと証明書を足す
+  GatewayAlbDnsName:
+    Type: String
+    Description: ゲートウェイのロードバランサーの DNS 名（管理画面のホスト名をここに向ける）
+  GatewayAlbHostedZoneId:
+    Type: String
+    Description: ゲートウェイのロードバランサーの CanonicalHostedZoneId
+  ListenerRulePriority:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 50000
+    Description: リスナーに足す振り分けの優先順位（ほかの振り分けと重ならない番号）
+  VpcEndpointSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: ゲートウェイのスタックが作った VPC エンドポイントのセキュリティグループ（なければ空）
+  UseFargateSpot:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: true なら Fargate Spot（約7割安い。まれに止められ、自動で起動し直す）で動かす
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: ゲートウェイと同じホストゾーン
+  ConsoleHostname:
+    Type: String
+    Description: 管理画面のホスト名（例 claude-admin.ai.example.co.jp）
+  UserPoolId:
+    Type: String
+    Description: ゲートウェイと同じ Cognito のユーザープール ID
+  OidcIssuer:
+    Type: String
+    Description: 発行者 URL（.env の OIDC_ISSUER）
+  GatewayUrl:
+    Type: String
+    Description: ゲートウェイの URL（https://<GATEWAY_HOSTNAME>）
+  AllowedEmailDomains:
+    Type: String
+    Description: 追加できるメールアドレスのドメイン（.env の ALLOWED_EMAIL_DOMAINS）
+  DeployEnvSecretName:
+    Type: String
+    Description: 反映で使う .env を入れた Secrets Manager のシークレットの名前（deploy-console.sh が作る）
+  ImageUri:
+    Type: String
+    Default: ""
+    Description: 管理画面の画像。空のときは、ECS のサービスを作らない（最初の1回目）
+  CreateManagedLoginBranding:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: マネージドログイン（新しいログイン画面）のドメインのとき true。従来のホストされた UI のときは false
+
+Conditions:
+  HasImage: !Not [!Equals [!Ref ImageUri, ""]]
+  HasVpceSg: !Not [!Equals [!Ref VpcEndpointSecurityGroupId, ""]]
+  MakeBranding: !Equals [!Ref CreateManagedLoginBranding, "true"]
+  Spot: !Equals [!Ref UseFargateSpot, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- 置き場所
+  # gateway.yaml.template と記録（state.json・apply.json）、反映で使うもの（kit/）、画像のビルドの入力（build/）
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 400 }
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      ImageScanningConfiguration: { ScanOnPush: true }
+      ImageTagMutability: IMMUTABLE
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"keep 10","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+
+  # 管理画面の出力。監査ログ（"type": "audit" の行）もここに残る
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub "/${GatewayName}/admin-console"
+      RetentionInDays: 400
+
+  # ---------------------------------------------------------------- ネットワーク
+  # 管理画面を開ける接続元は、ゲートウェイのロードバランサーの許可（.env の INGRESS_CIDR）がそのまま効く
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: admin-console task - 18765 from the gateway ALB only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 18765, ToPort: 18765, SourceSecurityGroupId: !Ref GatewayAlbSecurityGroupId }
+
+  # ゲートウェイのロードバランサーは、送り先を許可したところにしか送れない（CDK の既定）。管理画面への送り出しを足す
+  GatewayAlbEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref GatewayAlbSecurityGroupId
+      Description: gateway ALB to the admin-console task
+      IpProtocol: tcp
+      FromPort: 18765
+      ToPort: 18765
+      DestinationSecurityGroupId: !Ref TaskSecurityGroup
+
+  # 管理画面からゲートウェイの管理 API を呼ぶ
+  GatewayAlbIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref GatewayAlbSecurityGroupId
+      Description: admin-console task to the gateway admin API
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref TaskSecurityGroup
+
+  # ゲートウェイの VPC エンドポイント（Secrets Manager・Logs など）は、許可した相手からしか使えない
+  VpcEndpointIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasVpceSg
+    Properties:
+      GroupId: !Ref VpcEndpointSecurityGroupId
+      Description: admin-console task to the VPC endpoints
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref TaskSecurityGroup
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref ConsoleHostname
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - { DomainName: !Ref ConsoleHostname, HostedZoneId: !Ref HostedZoneId }
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 18765
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "10" }
+
+  # ゲートウェイのリスナーに、管理画面の証明書を2枚目として足す（SNI でホスト名ごとに使い分ける）
+  ListenerCertificate:
+    Type: AWS::ElasticLoadBalancingV2::ListenerCertificate
+    Properties:
+      ListenerArn: !Ref GatewayListenerArn
+      Certificates: [{ CertificateArn: !Ref Certificate }]
+
+  # 管理画面のホスト名宛てだけを管理画面へ送る。ほかはこれまでどおりゲートウェイへ（リスナーの既定の送り先）
+  ListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    DependsOn: ListenerCertificate
+    Properties:
+      ListenerArn: !Ref GatewayListenerArn
+      Priority: !Ref ListenerRulePriority
+      Conditions:
+        - Field: host-header
+          HostHeaderConfig: { Values: [!Ref ConsoleHostname] }
+      Actions:
+        - { Type: forward, TargetGroupArn: !Ref TargetGroup }
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ConsoleHostname
+      Type: A
+      AliasTarget:
+        DNSName: !Ref GatewayAlbDnsName
+        HostedZoneId: !Ref GatewayAlbHostedZoneId
+
+  # ---------------------------------------------------------------- ログイン（ゲートウェイと同じユーザープール）
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPoolId
+      ClientName: !Sub "${GatewayName}-admin-console"
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: [!Sub "https://${ConsoleHostname}/oauth/callback"]
+      LogoutURLs: [!Sub "https://${ConsoleHostname}/logged-out"]
+      SupportedIdentityProviders: [COGNITO]
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits: { IdToken: minutes, AccessToken: minutes, RefreshToken: days }
+      ReadAttributes: [email, email_verified]
+
+  ManagedLoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    Condition: MakeBranding
+    Properties:
+      UserPoolId: !Ref UserPoolId
+      ClientId: !Ref UserPoolClient
+      UseCognitoProvidedValues: true
+
+  # ---------------------------------------------------------------- 管理画面（ECS Fargate）
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${GatewayName}-admin-console"
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]
+
+  # 管理画面ができること（このユーザープールの操作、管理 API キーの読み取り、置き場所、反映の開始と経過）
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: admin-console
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cognito-idp:ListUsers
+                  - cognito-idp:ListGroups
+                  - cognito-idp:ListUsersInGroup
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminDeleteUser
+                  - cognito-idp:AdminEnableUser
+                  - cognito-idp:AdminDisableUser
+                  - cognito-idp:AdminUserGlobalSignOut
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminRemoveUserFromGroup
+                  - cognito-idp:AdminListGroupsForUser
+                  - cognito-idp:CreateGroup
+                  - cognito-idp:UpdateGroup
+                  - cognito-idp:DeleteGroup
+                  - cognito-idp:DescribeUserPoolClient
+                Resource: !Sub "arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${UserPoolId}"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GatewayName}-admin-write-key-*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource:
+                  - !Sub "${Bucket.Arn}/gateway.yaml.template"
+                  - !Sub "${Bucket.Arn}/state.json"
+                  - !Sub "${Bucket.Arn}/apply.json"
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt ApplyProject.Arn
+              - Effect: Allow
+                Action: logs:GetLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${ApplyProject}:*"
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasImage
+    Properties:
+      Family: !Sub "${GatewayName}-admin-console"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes: [{ Name: tmp }]
+      ContainerDefinitions:
+        - Name: console
+          Image: !Ref ImageUri
+          Essential: true
+          ReadonlyRootFilesystem: true
+          User: "10001"
+          PortMappings: [{ ContainerPort: 18765, Protocol: tcp }]
+          MountPoints: [{ SourceVolume: tmp, ContainerPath: /tmp }]
+          Environment:
+            - { Name: AWS_REGION, Value: !Ref "AWS::Region" }
+            - { Name: POOL_ID, Value: !Ref UserPoolId }
+            - { Name: OIDC_ISSUER, Value: !Ref OidcIssuer }
+            - { Name: GW, Value: !Ref GatewayUrl }
+            - { Name: GATEWAY_NAME, Value: !Ref GatewayName }
+            - { Name: ALLOWED_EMAIL_DOMAINS, Value: !Ref AllowedEmailDomains }
+            - { Name: CONSOLE_URL, Value: !Sub "https://${ConsoleHostname}" }
+            - { Name: CONSOLE_CLIENT_ID, Value: !Ref UserPoolClient }
+            - { Name: CONSOLE_BUCKET, Value: !Ref Bucket }
+            - { Name: APPLY_PROJECT, Value: !Ref ApplyProject }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: console
+
+  Service:
+    Type: AWS::ECS::Service
+    Condition: HasImage
+    DependsOn: ListenerRule
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: admin-console
+      # Spot は止められることがあるが、ECS が自動で起動し直す（ログインし直せば使える。CodeBuild の反映は止まらない）
+      CapacityProviderStrategy:
+        - CapacityProvider: !If [Spot, FARGATE_SPOT, FARGATE]
+          Weight: 1
+      TaskDefinition: !Ref TaskDefinition
+      # セッションと反映の状態を1台で持つので、入れ替えのときも同時に2台を動かさない
+      DesiredCount: 1
+      DeploymentConfiguration: { MaximumPercent: 100, MinimumHealthyPercent: 0 }
+      HealthCheckGracePeriodSeconds: 60
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - { ContainerName: console, ContainerPort: 18765, TargetGroupArn: !Ref TargetGroup }
+
+  # ---------------------------------------------------------------- 画像のビルド（deploy-console.sh が使う）
+  ImageBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: codebuild.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: image-build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: [s3:GetObject, s3:GetObjectVersion], Resource: !Sub "${Bucket.Arn}/build/*" }
+              - { Effect: Allow, Action: ecr:GetAuthorizationToken, Resource: "*" }
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage, ecr:BatchGetImage]
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${GatewayName}-admin-console-image:*"
+
+  ImageProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${GatewayName}-admin-console-image"
+      ServiceRole: !GetAtt ImageBuildRole.Arn
+      Artifacts: { Type: NO_ARTIFACTS }
+      TimeoutInMinutes: 30
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: REPO_URI, Value: !GetAtt Repository.RepositoryUri }
+          - { Name: IMAGE_TAG, Value: latest }
+      Source:
+        Type: S3
+        Location: !Sub "${Bucket}/build/console-src.zip"
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
+                - docker build --platform=linux/amd64 --provenance=false -f aws/Dockerfile -t "$REPO_URI:$IMAGE_TAG" .
+                - docker push "$REPO_URI:$IMAGE_TAG"
+
+  # ---------------------------------------------------------------- 反映（管理画面の「反映する」で動く）
+  # deploy.sh は CDK でゲートウェイのスタックを更新するので、強い権限が要る。
+  # CDK のブートストラップのロールを引き受け、deploy.sh が直接呼ぶ操作だけを足す
+  ApplyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: codebuild.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: apply
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CdkBootstrapRoles
+                Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/cdk-*"
+              - Sid: ConsoleBucket
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: [!Sub "${Bucket.Arn}/gateway.yaml.template", !Sub "${Bucket.Arn}/kit/*"]
+              - Sid: DeployEnv
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${DeployEnvSecretName}-*"
+              - Sid: GatewayStack
+                Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DescribeStackEvents]
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/ClaudeGatewayStack/*"
+              - Sid: GatewayBuildBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:CreateBucket, s3:PutObject, s3:GetObject]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::claude-gateway-build-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:${AWS::Partition}:s3:::claude-gateway-build-${AWS::AccountId}-${AWS::Region}/*"
+              - Sid: GatewayBuildRole
+                Effect: Allow
+                Action: [iam:CreateRole, iam:GetRole, iam:PutRolePolicy, iam:PassRole]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/claude-gateway-codebuild"
+              - Sid: GatewayBuildProject
+                Effect: Allow
+                Action: [codebuild:BatchGetProjects, codebuild:CreateProject, codebuild:UpdateProject, codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !Sub "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/claude-gateway-build"
+              - Sid: GatewayOidcSecret
+                Effect: Allow
+                Action: secretsmanager:PutSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GatewayName}-oidc-client-secret-*"
+              - Sid: GatewayService
+                Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${GatewayName}/${GatewayName}"
+              - Sid: OwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${GatewayName}-admin-console-apply:*"
+
+  ApplyProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${GatewayName}-admin-console-apply"
+      ServiceRole: !GetAtt ApplyRole.Arn
+      Artifacts: { Type: NO_ARTIFACTS }
+      TimeoutInMinutes: 60
+      ConcurrentBuildLimit: 1
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        EnvironmentVariables:
+          - { Name: CONSOLE_BUCKET, Value: !Ref Bucket }
+          # .env の中身（シークレットを含む）。CodeBuild はこの値をログに出さない
+          - { Name: DEPLOY_ENV, Type: SECRETS_MANAGER, Value: !Ref DeployEnvSecretName }
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            install:
+              runtime-versions:
+                nodejs: 20
+              commands:
+                - pip3 install --quiet pyyaml
+            build:
+              # 0.2 では、1つのシェルでコマンドを続けて実行する（cd や set が次のコマンドに残る）。
+              # そのため、場所は絶対パスで指し、途中で止めたいまとまりは ( ) の中で set -e を使う
+              commands:
+                # ゲートウェイの cdk フォルダ（手順2-8 などで直したコードを含む）。deploy-console.sh が作業用 PC から置いたもの
+                - |
+                  (
+                  set -euo pipefail
+                  mkdir -p "$CODEBUILD_SRC_DIR/cdk"
+                  aws s3api get-object --bucket "$CONSOLE_BUCKET" --key kit/gateway-cdk.tar.gz /tmp/gateway-cdk.tar.gz > /dev/null
+                  tar -xzf /tmp/gateway-cdk.tar.gz -C "$CODEBUILD_SRC_DIR/cdk"
+                  echo "OK: ゲートウェイの cdk フォルダを取りました"
+                  )
+                - (cd "$CODEBUILD_SRC_DIR/cdk" && npm ci --no-audit --no-fund --loglevel=error)
+                # .env の中身（シークレットを含む）は、ファイルに書くだけで画面に出さない
+                - (umask 077; printf '%s\n' "$DEPLOY_ENV" > "$CODEBUILD_SRC_DIR/cdk/.env")
+                # deploy.sh が使う claude の Linux 版（setup.sh が固定している版。公開されているチェックサムと照合する）
+                - |
+                  (
+                  set -euo pipefail
+                  CDK="$CODEBUILD_SRC_DIR/cdk"
+                  V=$(sed -n 's/^CLAUDE_VERSION="${CLAUDE_VERSION:-\(.*\)}"$/\1/p' "$CDK/scripts/setup.sh")
+                  [ -n "$V" ] || { echo "NG: scripts/setup.sh から claude の版を読めません"; exit 1; }
+                  mkdir -p "$CDK/linux-x64"
+                  curl -fsSL -o "$CDK/linux-x64/claude" "https://downloads.claude.ai/claude-code-releases/${V}/linux-x64/claude"
+                  EXP=$(curl -fsSL "https://downloads.claude.ai/claude-code-releases/${V}/manifest.json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["platforms"]["linux-x64"]["checksum"])')
+                  echo "${EXP}  $CDK/linux-x64/claude" | sha256sum -c --quiet
+                  chmod +x "$CDK/linux-x64/claude"
+                  echo "OK: claude $V（linux-x64）を取り、チェックサムを確かめました"
+                  )
+                - aws s3api get-object --bucket "$CONSOLE_BUCKET" --key kit/apply.sh /tmp/apply.sh > /dev/null
+                - GATEWAY_DIR="$CODEBUILD_SRC_DIR/cdk" bash /tmp/apply.sh
+
+Outputs:
+  ConsoleUrl:
+    Value: !Sub "https://${ConsoleHostname}/"
+  BucketName:
+    Value: !Ref Bucket
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  ImageProjectName:
+    Value: !Ref ImageProject
+  ApplyProjectName:
+    Value: !Ref ApplyProject
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  LogGroupName:
+    Value: !Ref LogGroup

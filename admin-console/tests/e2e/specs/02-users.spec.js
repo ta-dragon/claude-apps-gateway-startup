@@ -268,9 +268,9 @@ test("選んでまとめて: グループと所属の変更・無効化・有効
   await expect(pick("a@example.co.jp")).not.toBeChecked();
 });
 
-test("操作は監査ログに残り、キーは書かれない", async () => {
-  const kinds = env.audit().map((x) => x.action || x.op || x.kind);
-  expect(kinds.join(" ")).toMatch(/user/);
-  const raw = require("fs").readFileSync(env.file("data", "audit.jsonl"), "utf8");
-  expect(raw).not.toMatch(/wkey[A-Za-z0-9]{20,}/);
+test("操作は監査ログに、操作した人と一緒に残り、キーは書かれない", async () => {
+  const recs = env.audit();
+  expect(recs.map((x) => x.action).join(" ")).toMatch(/user/);
+  expect(recs.filter((x) => x.action === "user.create").every((x) => x.by === "admin@example.co.jp")).toBe(true);
+  expect(env.consoleOut()).not.toMatch(/wkey[A-Za-z0-9]{20,}/);
 });

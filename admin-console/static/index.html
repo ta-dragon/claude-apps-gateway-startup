@@ -16,6 +16,7 @@
     <div><dt>リージョン</dt><dd id="envRegion">—</dd></div>
   </dl>
   <button id="statusChip" class="chip" type="button" hidden></button>
+  <div class="who"><span id="whoami" class="whoami"></span><button id="logoutBtn" type="button" class="bandbtn">ログアウト</button></div>
 </header>
 <nav id="tabs" role="tablist" aria-label="管理メニュー">
   <button role="tab" id="t-home" aria-controls="tab-home" data-tab="home">ホーム</button>
@@ -260,8 +261,8 @@
     </ol>
     <div id="applyDiff"></div>
     <div class="bar"><button id="applyBtn" type="button">反映する</button><span id="applyState" class="state"></span></div>
-    <details class="note"><summary>反映の間も、ほかの画面は使えます。管理画面を止めても反映は止まりません。</summary>
-      <p>「反映する」を押すと、.env の値で設定ファイルを組み立てて検査し（stamp-config.sh）、通ったときだけ ./scripts/deploy.sh を実行します。</p>
+    <details class="note"><summary>反映は CodeBuild で行います。この画面を閉じても、反映は止まりません。</summary>
+      <p>「反映する」を押すと、CodeBuild が、確認した版の設定ファイルと .env の値で gateway.yaml を組み立てて検査し（stamp-config.sh）、通ったときだけ ./scripts/deploy.sh を実行します。反映先が .env と食い違うときは、deploy.sh を実行しません。</p>
     </details>
     <details id="logBox" class="log" hidden>
       <summary>実行ログ <span id="logPath" class="muted small"></span></summary>

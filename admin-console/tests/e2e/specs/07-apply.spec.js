@@ -1,4 +1,4 @@
-// 反映（デプロイ）: 反映の記録がないとき・反映の流れ・実行中の保存の禁止・未反映の差分・失敗・反映先の食い違い
+// 反映（デプロイ）: 反映の記録がないとき・反映の流れ（CodeBuild）・実行中の保存の禁止・未反映の差分・失敗・反映先の食い違い
 const fs = require("fs");
 const { test, expect } = require("@playwright/test");
 const env = require("../lib/env");
@@ -17,7 +17,7 @@ const groupRow = (page, name) => page.locator("#groupRows tr").filter({ has: pag
 // 「反映する」を押し、確認画面で反映先を確かめて始める
 async function startApply(page) {
   await page.locator("#applyBtn").click();
-  await ui.confirm(page, { title: "反映する", contains: ["123456789012", "127.0.0.1:18080", "ap-northeast-1_TestPool1", "ap-northeast-1"], ok: "反映する" });
+  await ui.confirm(page, { title: "反映する", contains: ["123456789012", "127.0.0.1:18080", "ap-northeast-1_TestPool1", "ap-northeast-1", "claude-gateway-console-apply"], ok: "反映する" });
 }
 async function waitDone(page) {
   await expect(page.locator("#applyMark")).toBeHidden({ timeout: 45_000 });
@@ -65,7 +65,9 @@ test("反映: 実行中の表示から、すべて届いた状態になる", asy
   await expect(page.locator("#applyBtn")).toHaveText("もう一度反映する");
   await expect(page.locator("#statusChip")).toBeHidden();
   for (const s of ["edit", "save", "apply"]) await expect(step(page, s)).toHaveClass("done");
-  expect(fs.readdirSync(env.file("data", "logs")).length).toBeGreaterThan(0);
+  await expect(page.locator("#logPath")).toContainText("CodeBuild claude-gateway-console-apply:");
+  await expect(page.locator("#logPath")).toContainText("admin@example.co.jp が開始");
+  await expect(page.locator("#applyLog")).toContainText("管理画面で確認した版の gateway.yaml.template を取りました");
 });
 
 test("未保存の変更があれば、保存しに行くよう案内する", async ({ page }) => {
@@ -108,7 +110,7 @@ test("反映の実行中は、モデルを保存できない", async ({ page }) 
   await box(page, "claude-standard", SONNET).uncheck();
   await page.locator("#savePolicies").click();
   await ui.confirm(page, { ok: "保存" });
-  await ui.expectError(page, "反映（deploy.sh）の実行中は、モデル設定を保存できません");
+  await ui.expectError(page, "反映の実行中は、モデル設定を保存できません");
   await ui.tab(page, "home");
   await expect(page.locator("#attnList")).toContainText("モデル設定を利用者に反映しています");
   await ui.tab(page, "apply");
@@ -194,16 +196,17 @@ test("反映済みの設定に残るグループは、反映するまで削除�
   await expect(groupRow(page, "claude-temp")).toHaveCount(0);
 });
 
-test("反映先が画面の接続先と食い違うときは反映しない", async ({ page }) => {
+test("反映先（CodeBuild の .env）が画面の接続先と食い違うときは、deploy.sh を実行しない", async ({ page }) => {
   const p = env.file("gw", ".env");
   const orig = fs.readFileSync(p, "utf8");
   try {
     fs.writeFileSync(p, orig.replace("GATEWAY_HOSTNAME=127.0.0.1:18080", "GATEWAY_HOSTNAME=other.example.co.jp"));
-    await page.locator("#applyBtn").click();
-    await ui.confirm(page, { title: "反映できません", contains: ["一致しません", "other.example.co.jp"], ok: "閉じる" });
-    await expect(page.locator("#dlgCancel")).toBeHidden();
-    await expect(page.locator("#applyMark")).toBeHidden();
-    await expect(page.locator("#logBox summary")).toBeVisible();
+    await startApply(page);
+    await waitDone(page);
+    await expect(page.locator("#applyResult")).toContainText("反映に失敗しました");
+    await expect(page.locator("#applyLog")).toContainText("other.example.co.jp");
+    await expect(page.locator("#applyLog")).toContainText("デプロイしていません");
+    await expect(page.locator("#applyLog")).not.toContainText("Claude Gateway Deploy");
   } finally {
     fs.writeFileSync(p, orig);
   }

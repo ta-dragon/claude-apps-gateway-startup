@@ -4,3 +4,7 @@ gw/
 console.out
 mock-state.json
 mock.log
+s3/
+cb/
+idp-user.json
+idp.out
