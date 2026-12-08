@@ -2,7 +2,7 @@
 
 管理画面（`console.py`）を、実物のゲートウェイ・PostgreSQL・模擬の `aws` コマンド・模擬の Cognito と組み合わせて試すテストです。WSL（Ubuntu）で動かします。AWS には接続しません。
 
-AWS では S3・CodeBuild・CloudWatch Logs・Cognito のログインを使いますが、テストではどれも模擬に置き換えます。S3 は `s3/` のファイル（版つき）、CodeBuild の反映は `aws/apply.sh` を `gw/`（模擬の deploy.sh が入ったゲートウェイのフォルダ）で裏で動かし、Cognito のログイン画面は `fake_idp.py`（127.0.0.1:18090）が自動で通します。
+AWS では S3・CodeBuild・CloudWatch Logs・Cognito のログインを使いますが、テストではどれも模擬に置き換えます。S3 は `s3/` のファイル（版つき）、CodeBuild の反映は、S3 に `apply-request.json` が置かれたら（EventBridge の代わりに）`aws/apply.sh` を `gw/`（模擬の deploy.sh が入ったゲートウェイのフォルダ）で裏で動かし、Cognito のログイン画面は `fake_idp.py`（127.0.0.1:18090）が自動で通します。
 
 ## 準備（PC ごとに1回）
 
@@ -102,14 +102,14 @@ bash dev-up.sh
 | `dev-up.sh`・`demo-tags.sh`・`restart-console.sh` | 画面を手で確かめるための補助 |
 | `t1.sh` | 管理画面 API（ユーザー・グループ・上限・利用料、キーが漏れないこと） |
 | `t2.py` | `gateway.yaml.template` の書き換えと、書き換えた設定で実物のゲートウェイが起動するか |
-| `t3.sh` | 反映（CodeBuild で deploy.sh を実行する）の流れ |
+| `t3.sh` | 反映（CodeBuild で deploy.sh を実行する）の流れ。依頼から始まること、形の違う依頼・始まらないビルド・遅れて始まったビルドでは deploy.sh を実行しないこと |
 | `t5.sh` | 既にある行と同じグループを追加しても、モデル設定の行が重複しないか |
 | `t6.sh` | 部署（入れ子の部・課・係） |
 | `t7.sh` | 反映の etag・反映先（CodeBuild の .env との食い違い）・二重起動・管理画面の再起動後の続き、所属変更の失敗時の戻し、グループ削除、部署 ID の再利用 |
 | `t8.py` | 管理 API キーの送信先の制限と、`/effective` のページのたどり方 |
 | `t9.py` | ホーム（`/api/dashboard`）の集計 |
-| `t10.sh` | ログイン（管理者グループだけ、ID トークンの確かめ、state・nonce・PKCE、戻り先、ログアウト、権限の確かめ直し、Host・Origin） |
-| `bin/aws` | `aws` CLI の模擬（cognito-idp・secretsmanager・sts・s3api・codebuild・logs の一部）。状態は `mock-state.json`、S3 は `s3/`、CodeBuild は `cb/` に持つ |
+| `t10.sh` | ログイン（管理者グループだけ、ID トークンの確かめ、state・nonce・PKCE、戻り先（ほかのサイトへ移さない・ヘッダーを差し込ませない）、ログアウト、権限の確かめ直し（Cognito に問い合わせられない状態が続いたら締め出す）、Host・Origin） |
+| `bin/aws` | `aws` CLI の模擬（cognito-idp・secretsmanager・sts・s3api・codebuild・logs の一部）。状態は `mock-state.json`、S3 は `s3/`、CodeBuild は `cb/` に持つ。`apply-request.json` を置くと反映のビルドを始める（`mock-fail` に `eventbridge` の行があれば始めない）。`codebuild start-build` は権限がないものとして断る |
 | `gwdir/` | 試験用のゲートウェイのフォルダ。`gateway.yaml.template` と `scripts/stamp-config.sh` は anthropic-on-aws の claude-apps-gateway から持ってきたもの、`scripts/deploy.sh` は模擬 |
 | `gateway-test.yaml` | 実物のゲートウェイを試験用に動かす設定 |
 | `get-claude.sh` | 実物のゲートウェイを `.bin/claude` に取ってくる |

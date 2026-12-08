@@ -26,7 +26,8 @@ async function api(method, path, body) {
   let j = null;
   try { j = await r.json(); } catch { /* テキストの応答 */ }
   // ログインが切れたら、ログインの画面へ移る（入力中の内容は残らない）
-  if (r.status === 401 && j && j.login) { location.assign("/login"); throw new Error(j.error); }
+  // ログインし直したら、今開いているタブ（#users など）に戻る
+  if (r.status === 401 && j && j.login) { location.assign("/login?next=" + encodeURIComponent("/" + location.hash)); throw new Error(j.error); }
   if (!r.ok) throw new Error((j && j.error) || `HTTP ${r.status}`);
   return j;
 }

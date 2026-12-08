@@ -34,7 +34,26 @@ ok "$(code -b /tmp/ck10a "$CB")" 400 "同じ state は2回使えない"
 AUTH=$(curl -s -c /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$B/login?next=//evil.example/x")
 CB=$(curl -s -o /dev/null -w '%{redirect_url}' "$AUTH")
 ok "$(curl -s -b /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$CB")" "$B/" "ほかのサイトへは移らない"
+# \ はブラウザが / と読むため、/\evil.example は //evil.example と同じになる
+AUTH=$(curl -s -c /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$B/login?next=/%5Cevil.example")
+CB=$(curl -s -o /dev/null -w '%{redirect_url}' "$AUTH")
+ok "$(curl -s -b /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$CB")" "$B/" "\\ を使ってもほかのサイトへは移らない"
+# 改行を含む戻り先で、応答にヘッダーを差し込めない
+AUTH=$(curl -s -c /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$B/login?next=/%0d%0aX-Injected:%201")
+CB=$(curl -s -o /dev/null -w '%{redirect_url}' "$AUTH")
+curl -s -b /tmp/ck10a -D /tmp/ct10.hdr -o /dev/null "$CB"
+ok "$(grep -ci '^x-injected' /tmp/ct10.hdr)" 0 "戻り先からヘッダーを差し込めない"
+ok "$(grep -i '^location:' /tmp/ct10.hdr | tr -d '\r')" "Location: /" "改行を含む戻り先は / にする"
+AUTH=$(curl -s -c /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$B/login?next=/%E3%81%82")
+CB=$(curl -s -o /dev/null -w '%{redirect_url}' "$AUTH")
+ok "$(curl -s -b /tmp/ck10a -o /dev/null -w '%{http_code} %{redirect_url}' "$CB")" "302 $B/" "日本語を含む戻り先でもログインできる"
+AUTH=$(curl -s -c /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$B/login?next=%2F%23users")
+CB=$(curl -s -o /dev/null -w '%{redirect_url}' "$AUTH")
+ok "$(curl -s -b /tmp/ck10a -o /dev/null -w '%{redirect_url}' "$CB")" "$B/#users" "開いていたタブに戻る"
 ok "$(code "$B/oauth/callback?code=x&state=nothing")" 400 "知らない state は 400"
+ok "$(code "$B/oauth/callback?error=access_denied&error_description=%E3%81%93%E3%81%A1%E3%82%89%E3%81%AB%E9%9B%BB%E8%A9%B1")" 403 "Cognito のエラー"
+ok "$(has 'こちらに電話')" 0 "URL の文言は画面に出さない"
+ok "$(has 'access_denied')" 1 "エラーコードは出す"
 
 echo "== ログアウト"
 bash login.sh $J >/dev/null
@@ -66,6 +85,16 @@ bash login.sh $J >/dev/null
 echo "admin-get-user" > mock-fail
 ok "$(st)" 200 "Cognito に問い合わせられないときは締め出さない"
 rm -f mock-fail
+# 問い合わせられない状態が SESSION_UNVERIFIED_MINUTES より長く続いたら、ログインし直してもらう
+SESSION_RECHECK_MINUTES=0 SESSION_UNVERIFIED_MINUTES=0.02 bash restart-console.sh >/dev/null
+bash login.sh $J >/dev/null
+echo "admin-get-user" > mock-fail
+ok "$(st)" 200 "問い合わせられなくても、少しの間は使える"
+sleep 2
+ok "$(st)" 401 "問い合わせられない状態が続いたら締め出す"
+grep -q '"action": "session.revoke".*確かめられない状態が続いた' console.out && ok 1 1 "締め出した理由を記録" || ok 0 1 "締め出した理由を記録"
+rm -f mock-fail
+bash login.sh $J >/dev/null
 
 echo "== Host と Origin"
 ok "$(code -b $J -H 'Host: claude-admin.evil.example' $B/api/status)" 421 "Host 違いは 421"

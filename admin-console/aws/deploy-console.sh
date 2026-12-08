@@ -10,6 +10,7 @@
 #   2. .env を Secrets Manager（<GATEWAY_NAME>-console-deploy-env）に置く。反映（CodeBuild）がこれを使う
 #   3. スタック（<GATEWAY_NAME>-admin-console）を作る。最初の1回は、画像がないので ECS のサービスを作らない
 #   4. gateway.yaml.template を S3 に置く（S3 にまだないときだけ。以後は S3 のものが正本）。
+#      その access_control.allow_cidrs に管理画面の範囲がなければ足す（このときは、あとで画面から反映する）。
 #      反映のスクリプトと、ゲートウェイの cdk フォルダ（手順2-8 で直したコードを含む）も置く
 #   5. CodeBuild で画像を作り、スタックを更新してサービスを起動する
 #
@@ -19,6 +20,8 @@
 #   CONSOLE_STACK     スタックの名前。既定は <GATEWAY_NAME>-admin-console
 #   CONSOLE_SPOT      true（既定）なら Fargate Spot で動かす。false で通常の Fargate
 #   CONSOLE_RULE_PRIORITY  リスナーに足す振り分けの優先順位。既定は、前と同じ番号か、100 から探した空き番号
+#   CONSOLE_CIDR      管理画面のサブネットの範囲（/27 など。2つに分けて2つの AZ に作る）。既定は、前と同じ範囲か、
+#                     VPC の中の空いている /27。この範囲を gateway.yaml.template の allow_cidrs に足す
 set -euo pipefail
 export AWS_PAGER=""
 
@@ -78,8 +81,37 @@ if ! [[ "$PRIO" =~ ^[0-9]+$ ]]; then
   used=" $(aws elbv2 describe-rules --listener-arn "$LISTENER" --query 'Rules[].Priority' --output text | tr '\t' ' ') "
   PRIO=100; while [[ "$used" == *" $PRIO "* ]]; do PRIO=$((PRIO + 1)); done
 fi
-SUBNETS=$(aws elbv2 describe-load-balancers --load-balancer-arns "$alb_arn" \
-  --query 'LoadBalancers[0].AvailabilityZones[].SubnetId' --output text | tr '\t' ',')
+# 管理画面のサブネット: ロードバランサーと同じ AZ に2つ。範囲は、前に作ったものがあれば同じもの、
+# なければ VPC の中の空いている /27 を2つの /28 に分けて使う（ゲートウェイの trusted_proxies の範囲と重ならない）
+AZS=$(aws elbv2 describe-load-balancers --load-balancer-arns "$alb_arn" \
+  --query 'LoadBalancers[0].AvailabilityZones[].ZoneName' --output text | tr '\t' '\n' | sort | head -2 | paste -sd, -)
+[[ "$AZS" == *,* ]] || die "ゲートウェイのロードバランサーの AZ が2つ見つかりません"
+CONSOLE_CIDR="${CONSOLE_CIDR:-}"
+if [ -z "$CONSOLE_CIDR" ]; then
+  CONSOLE_CIDR=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+    --query "Stacks[0].Parameters[?ParameterKey=='ConsoleCidr'].ParameterValue | [0]" --output text 2>/dev/null || true)
+  [ "$CONSOLE_CIDR" = "None" ] && CONSOLE_CIDR=""
+fi
+if [ -z "$CONSOLE_CIDR" ]; then
+  vpc_cidr=$(aws ec2 describe-vpcs --vpc-ids "$VPC_ID" --query 'Vpcs[0].CidrBlock' --output text)
+  used_cidrs=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC_ID" --query 'Subnets[].CidrBlock' --output text)
+  CONSOLE_CIDR=$(python3 - "$vpc_cidr" $used_cidrs <<'PY'
+import ipaddress, sys
+vpc = ipaddress.ip_network(sys.argv[1])
+used = [ipaddress.ip_network(c) for c in sys.argv[2:]]
+# 後ろ（大きい番地）から探す。CDK のサブネットは前から順に作られるため、重なりにくい
+for n in reversed(list(vpc.subnets(new_prefix=27))):
+    if not any(n.overlaps(u) for u in used):
+        print(n); break
+PY
+)
+  [ -n "$CONSOLE_CIDR" ] || die "VPC（$vpc_cidr）に、管理画面のサブネットを作る空き（/27）がありません。CONSOLE_CIDR で指定してください"
+fi
+CONSOLE_SUBNETS=$(python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1]); a=list(n.subnets(prefixlen_diff=1)); print(",".join(map(str,a)))' "$CONSOLE_CIDR") \
+  || die "CONSOLE_CIDR（$CONSOLE_CIDR）が範囲の形（例 10.0.255.224/27）ではありません"
+NAT=$(aws ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$VPC_ID" "Name=state,Values=available" \
+  --query 'NatGateways[].NatGatewayId' --output text | tr '\t' '\n' | head -1)
+[ -n "$NAT" ] && [ "$NAT" != "None" ] || die "VPC $VPC_ID に NAT ゲートウェイがありません（管理画面は NAT から Cognito などへ出ます）"
 VPCE_SG=$(res "ResourceType=='AWS::EC2::SecurityGroup' && contains(LogicalResourceId,'VpceSg')" || true)
 VPCE_SG="${VPCE_SG%%[[:space:]]*}"; [ "$VPCE_SG" = "None" ] && VPCE_SG=""
 if [ -z "$HOSTED_ZONE_ID" ]; then
@@ -99,7 +131,7 @@ else
 fi
 cat <<EOF
   VPC                $VPC_ID
-  サブネット         $SUBNETS
+  管理画面の範囲     $CONSOLE_CIDR（サブネット $CONSOLE_SUBNETS、AZ $AZS、NAT $NAT）
   ゲートウェイの SG  $ALB_SG
   相乗りするリスナー $LISTENER（振り分けの優先順位 $PRIO）
   エンドポイントの SG ${VPCE_SG:-なし}
@@ -123,7 +155,8 @@ echo "OK"
 
 # ---------------------------------------------------------------- 3. スタック
 params=(
-  "GatewayName=$GATEWAY_NAME" "VpcId=$VPC_ID" "PrivateSubnetIds=$SUBNETS"
+  "GatewayName=$GATEWAY_NAME" "VpcId=$VPC_ID" "ConsoleSubnetCidrs=$CONSOLE_SUBNETS" "ConsoleCidr=$CONSOLE_CIDR"
+  "ConsoleAvailabilityZones=$AZS" "NatGatewayId=$NAT"
   "GatewayAlbSecurityGroupId=$ALB_SG" "VpcEndpointSecurityGroupId=$VPCE_SG"
   "GatewayListenerArn=$LISTENER" "GatewayAlbDnsName=$ALB_DNS" "GatewayAlbHostedZoneId=$ALB_ZONE"
   "ListenerRulePriority=$PRIO" "UseFargateSpot=$SPOT"
@@ -153,6 +186,66 @@ else
     --body "$GATEWAY_DIR/gateway.yaml.template" --content-type text/yaml > /dev/null
   echo "OK: $GATEWAY_DIR/gateway.yaml.template を置きました"
 fi
+# ゲートウェイの allow_cidrs に管理画面の範囲を足す（足さないと、管理画面からの管理 API が 403 になる）
+APPLY_NEEDED=0
+tpl=$(mktemp)
+tpl_etag=$(aws s3api get-object --bucket "$BUCKET" --key gateway.yaml.template "$tpl" --query ETag --output text)
+allow=$(python3 - "$tpl" "$tpl.new" "$CONSOLE_CIDR" <<'PY'
+import ipaddress, re, sys
+import yaml
+src, dst, cidr = sys.argv[1], sys.argv[2], ipaddress.ip_network(sys.argv[3])
+text = open(src, encoding="utf-8").read()
+PH = re.compile(r"@@([A-Z0-9_]+)@@")
+def parse(t):
+    lines = ["# " + l if re.fullmatch(r"\s*@@[A-Z0-9_]+@@\s*", l) else PH.sub(r"ATAT_\1_ATAT", l) for l in t.splitlines()]
+    return yaml.safe_load("\n".join(lines)) or {}
+doc = parse(text)
+ac = doc.get("access_control") or {}
+cur = ac.get("allow_cidrs") or []
+if not cur:
+    print("none"); sys.exit(0)        # allow_cidrs がなければ、接続元で制限していない
+nets = [ipaddress.ip_network(str(c), strict=False) for c in cur]
+if any(cidr.subnet_of(n) for n in nets if n.version == cidr.version):
+    print("ok"); sys.exit(0)
+trusted = [ipaddress.ip_network(str(c), strict=False) for c in ((doc.get("listen") or {}).get("trusted_proxies") or [])]
+if any(cidr.overlaps(t) for t in trusted):
+    sys.exit(f"管理画面の範囲 {cidr} が listen.trusted_proxies と重なっています。CONSOLE_CIDR で別の範囲を指定してください")
+lines = text.split("\n")
+idx = [i for i, l in enumerate(lines) if re.fullmatch(r"\s*allow_cidrs:\s*(#.*)?", l)]
+if len(idx) != 1:
+    sys.exit("gateway.yaml.template の access_control.allow_cidrs を見つけられません（1行に [ ] で書いた形は直せません）")
+i = idx[0]
+j = next((k for k in range(i + 1, len(lines)) if lines[k].strip() and not lines[k].strip().startswith("#")), None)
+m = re.match(r"(\s*)- ", lines[j]) if j is not None else None
+if not m:
+    sys.exit("gateway.yaml.template の allow_cidrs の書き方を読めません")
+# 一覧の最後の項目のあとに足す（コメントや空行は飛ばし、字下げの浅い行で止まる）
+last = j
+for k in range(j + 1, len(lines)):
+    if re.match(re.escape(m.group(1)) + r"- ", lines[k]):
+        last = k
+    elif lines[k].strip() and not lines[k].strip().startswith("#"):
+        break
+lines.insert(last + 1, f"{m.group(1)}- {cidr}      # 管理画面（admin-console）のタスク")
+new = "\n".join(lines)
+d2 = parse(new)
+want = dict(doc); want["access_control"] = dict(ac, allow_cidrs=list(cur) + [str(cidr)])
+if d2 != want:
+    sys.exit("allow_cidrs に足したあとの内容が想定と違うため、中止しました")
+open(dst, "w", encoding="utf-8", newline="").write(new)
+print("added")
+PY
+) || die "gateway.yaml.template の allow_cidrs に管理画面の範囲を足せませんでした"
+case "$allow" in
+  added)
+    aws s3api put-object --bucket "$BUCKET" --key gateway.yaml.template --if-match "$tpl_etag" \
+      --body "$tpl.new" --content-type text/yaml > /dev/null
+    APPLY_NEEDED=1
+    echo "OK: gateway.yaml.template の allow_cidrs に $CONSOLE_CIDR を足しました（ゲートウェイへの反映が必要です）" ;;
+  ok) echo "OK: allow_cidrs に管理画面の範囲 $CONSOLE_CIDR が入っています" ;;
+  none) echo "OK: allow_cidrs が空なので、接続元の制限はありません（足すものはありません）" ;;
+esac
+rm -f "$tpl" "$tpl.new"
 aws s3api put-object --bucket "$BUCKET" --key kit/apply.sh --body "$here/apply.sh" --content-type text/x-shellscript > /dev/null
 echo "OK: kit/apply.sh"
 # 反映（CodeBuild）は、この PC の cdk フォルダと同じコードで deploy.sh を実行する（手順2-8 で直したコードを含む）。
@@ -206,3 +299,11 @@ cat <<EOF
   入れるのは、gateway.yaml.template の admin.admin_groups のグループに入っている人だけです。
   ログ（監査ログを含む）: CloudWatch Logs の $(out LogGroupName)
 EOF
+if [ "$APPLY_NEEDED" = 1 ]; then
+  cat <<EOF
+
+  ※ gateway.yaml.template の allow_cidrs に管理画面の範囲（$CONSOLE_CIDR）を足しました。
+    ゲートウェイに反映するまでは、ホーム・利用料・利用上限の画面がゲートウェイの 403 で使えません。
+    管理画面にログインし、「反映」の画面で反映してください（10分ほどかかります）。
+EOF
+fi

@@ -1,22 +1,49 @@
 #!/bin/bash
 # 反映: 管理画面の「反映する」で、CodeBuild の中で実行する。
-# anthropic-on-aws の claude-apps-gateway/cdk（GATEWAY_DIR）で、次の順に進める。
+# 管理画面は CodeBuild を直接始めず、S3 に反映の依頼（apply-request.json）を置く。EventBridge がその版の番号
+# （REQUEST_VERSION）だけを渡してビルドを始める。このスクリプトは、anthropic-on-aws の claude-apps-gateway/cdk
+# （GATEWAY_DIR）で、次の順に進める。
+#   0. 依頼を S3 から取り、形と締め切りを確かめる
 #   1. 管理画面が確認した版の gateway.yaml.template を S3 から取る
 #   2. .env（Secrets Manager から書き出したもの）と、管理画面の反映先が同じか確かめる
 #   3. stamp-config.sh で gateway.yaml を組み立て、policies が確認画面の内容と同じか確かめる
 #   4. ./scripts/deploy.sh を実行する
 # 途中で問題があれば NG の行を出して止まり、deploy.sh は実行しない。
-# 管理画面から受け取る環境変数: TEMPLATE_BUCKET TEMPLATE_KEY TEMPLATE_VERSION
-#   EXPECT_ACCOUNT EXPECT_HOSTNAME EXPECT_POOL EXPECT_REGION EXPECT_POLICIES_SHA256
+# 受け取る環境変数: CONSOLE_BUCKET（プロジェクトの設定）、REQUEST_VERSION（EventBridge）、CODEBUILD_START_TIME（CodeBuild）
 set -uo pipefail
 ng() { echo "NG: $*"; exit 1; }
 cd "${GATEWAY_DIR:?GATEWAY_DIR が設定されていません}" || ng "GATEWAY_DIR（$GATEWAY_DIR）に移れません"
 [ -f .env ] || ng ".env がありません"
 [ -x scripts/deploy.sh ] || ng "scripts/deploy.sh がありません"
 
+# --- 0. 依頼（管理画面が書いたもの。値はすべて形を確かめてから使う）
+vre='^[A-Za-z0-9._+/=-]{1,1024}$'
+[[ "${REQUEST_VERSION:-}" =~ $vre ]] || ng "反映の依頼の版（REQUEST_VERSION）がありません。管理画面の「反映する」から始めてください"
+req=$(mktemp)
+aws s3api get-object --bucket "$CONSOLE_BUCKET" --key apply-request.json --version-id "$REQUEST_VERSION" "$req" > /dev/null \
+  || ng "反映の依頼（s3://$CONSOLE_BUCKET/apply-request.json の版 $REQUEST_VERSION）を取れません"
+vals=$(python3 - "$req" "${CODEBUILD_START_TIME:-0}" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+pat = {"template_version": r"[A-Za-z0-9._+/=-]{1,1024}", "account": r"[0-9]{12}", "hostname": r"[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?",
+       "pool": r"[a-z0-9-]+_[A-Za-z0-9]+", "region": r"[a-z0-9-]{1,32}", "policies_sha256": r"[0-9a-f]{64}"}
+for k, p in pat.items():
+    if not isinstance(d.get(k), str) or not re.fullmatch(p, d[k]):
+        sys.exit(f"NG: 依頼の {k} の形が正しくありません")
+start = int(sys.argv[2]) / 1000
+if not isinstance(d.get("deadline"), int) or start > d["deadline"]:
+    sys.exit("NG: 依頼の締め切りを過ぎてから始まったビルドです（管理画面では失敗と表示済み）")
+print("\n".join(d[k] for k in pat))
+PY
+) || ng "反映の依頼を使えません。deploy.sh は実行していません"
+{ read -r TEMPLATE_VERSION; read -r EXPECT_ACCOUNT; read -r EXPECT_HOSTNAME; read -r EXPECT_POOL; read -r EXPECT_REGION
+  read -r EXPECT_POLICIES_SHA256; } <<< "$vals"
+rm -f "$req"
+echo "OK: 反映の依頼を取りました（版 $REQUEST_VERSION）"
+
 # --- 1. テンプレート
-aws s3api get-object --bucket "$TEMPLATE_BUCKET" --key "$TEMPLATE_KEY" --version-id "$TEMPLATE_VERSION" \
-  gateway.yaml.template > /dev/null || ng "s3://$TEMPLATE_BUCKET/$TEMPLATE_KEY（版 $TEMPLATE_VERSION）を取れません"
+aws s3api get-object --bucket "$CONSOLE_BUCKET" --key gateway.yaml.template --version-id "$TEMPLATE_VERSION" \
+  gateway.yaml.template > /dev/null || ng "s3://$CONSOLE_BUCKET/gateway.yaml.template（版 $TEMPLATE_VERSION）を取れません"
 echo "OK: 管理画面で確認した版の gateway.yaml.template を取りました（版 $TEMPLATE_VERSION）"
 
 # --- 2. 反映先（.env の値は画面・ログに出さない。比べた結果だけを出す）

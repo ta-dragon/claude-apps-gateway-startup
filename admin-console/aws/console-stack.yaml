@@ -11,9 +11,20 @@ Parameters:
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: ゲートウェイの VPC
-  PrivateSubnetIds:
-    Type: List<AWS::EC2::Subnet::Id>
-    Description: ゲートウェイの社内向けロードバランサーがある private サブネット（管理画面のタスクもここで動かす）
+  ConsoleSubnetCidrs:
+    Type: CommaDelimitedList
+    Description: >-
+      管理画面のタスクを動かす2つのサブネットの範囲（VPC の中の空いている範囲。deploy-console.sh が選ぶ）。
+      ゲートウェイの trusted_proxies の範囲とは分け、2つを合わせた範囲（ConsoleCidr）を allow_cidrs に入れる
+  ConsoleCidr:
+    Type: String
+    Description: ConsoleSubnetCidrs の2つを合わせた範囲（ゲートウェイの access_control.allow_cidrs に入れる値）
+  ConsoleAvailabilityZones:
+    Type: List<AWS::EC2::AvailabilityZone::Name>
+    Description: 管理画面のサブネットを作る AZ（ゲートウェイのロードバランサーが使っている AZ から2つ）
+  NatGatewayId:
+    Type: String
+    Description: 管理画面のサブネットから外（Cognito・CodeBuild などの API）へ出るときに使う、ゲートウェイの VPC の NAT ゲートウェイ
   GatewayAlbSecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
     Description: ゲートウェイのロードバランサーのセキュリティグループ（管理画面との行き来の許可を足す）
@@ -97,6 +108,9 @@ Resources:
         RestrictPublicBuckets: true
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # apply-request.json を置いたことを EventBridge に知らせる（反映のビルドを始める）
+      NotificationConfiguration:
+        EventBridgeConfiguration: { EventBridgeEnabled: true }
       LifecycleConfiguration:
         Rules:
           - Id: old-versions
@@ -136,7 +150,50 @@ Resources:
       RetentionInDays: 400
 
   # ---------------------------------------------------------------- ネットワーク
-  # 管理画面を開ける接続元は、ゲートウェイのロードバランサーの許可（.env の INGRESS_CIDR）がそのまま効く
+  # 管理画面を開ける接続元は、ゲートウェイのロードバランサーの許可（.env の INGRESS_CIDR）がそのまま効く。
+  # 管理画面のタスクは専用のサブネットで動かす。ゲートウェイは trusted_proxies の範囲（ロードバランサーと
+  # タスクの private サブネット）からの送信元を「中継」とみなして飛ばすため、同じ範囲から管理 API を呼ぶと
+  # allow_cidrs に当たらず 403 になる。専用の範囲にして、その範囲を allow_cidrs に入れる
+  ConsoleSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: !Select [0, !Ref ConsoleSubnetCidrs]
+      AvailabilityZone: !Select [0, !Ref ConsoleAvailabilityZones]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${GatewayName}-admin-console-a" }]
+
+  ConsoleSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: !Select [1, !Ref ConsoleSubnetCidrs]
+      AvailabilityZone: !Select [1, !Ref ConsoleAvailabilityZones]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${GatewayName}-admin-console-b" }]
+
+  ConsoleRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${GatewayName}-admin-console" }]
+
+  # 外へは、ゲートウェイの VPC の NAT ゲートウェイから出る（新しい NAT は作らない）
+  ConsoleDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ConsoleRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayId
+
+  ConsoleSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ConsoleSubnetA, RouteTableId: !Ref ConsoleRouteTable }
+
+  ConsoleSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ConsoleSubnetB, RouteTableId: !Ref ConsoleRouteTable }
+
   TaskSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -320,8 +377,11 @@ Resources:
                   - !Sub "${Bucket.Arn}/gateway.yaml.template"
                   - !Sub "${Bucket.Arn}/state.json"
                   - !Sub "${Bucket.Arn}/apply.json"
+                  - !Sub "${Bucket.Arn}/apply-request.json"
+              # 反映は始めない（StartBuild を持たない）。依頼を置き、始まったビルドの状態を読むだけ。
+              # StartBuild では実行する中身（buildspec など）を差し替えられ、IAM ではそれを止められないため
               - Effect: Allow
-                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Action: [codebuild:BatchGetBuilds, codebuild:ListBuildsForProject]
                 Resource: !GetAtt ApplyProject.Arn
               - Effect: Allow
                 Action: logs:GetLogEvents
@@ -359,6 +419,7 @@ Resources:
             - { Name: CONSOLE_CLIENT_ID, Value: !Ref UserPoolClient }
             - { Name: CONSOLE_BUCKET, Value: !Ref Bucket }
             - { Name: APPLY_PROJECT, Value: !Ref ApplyProject }
+            - { Name: CONSOLE_CIDR, Value: !Ref ConsoleCidr }
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -369,7 +430,7 @@ Resources:
   Service:
     Type: AWS::ECS::Service
     Condition: HasImage
-    DependsOn: ListenerRule
+    DependsOn: [ListenerRule, ConsoleDefaultRoute, ConsoleSubnetARoutes, ConsoleSubnetBRoutes]
     Properties:
       Cluster: !Ref Cluster
       ServiceName: admin-console
@@ -385,7 +446,7 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
-          Subnets: !Ref PrivateSubnetIds
+          Subnets: [!Ref ConsoleSubnetA, !Ref ConsoleSubnetB]
           SecurityGroups: [!Ref TaskSecurityGroup]
       LoadBalancers:
         - { ContainerName: console, ContainerPort: 18765, TargetGroupArn: !Ref TargetGroup }
@@ -457,11 +518,11 @@ Resources:
               - Sid: CdkBootstrapRoles
                 Effect: Allow
                 Action: sts:AssumeRole
-                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/cdk-*"
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/cdk-hnb659fds-*-${AWS::AccountId}-${AWS::Region}"
               - Sid: ConsoleBucket
                 Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion]
-                Resource: [!Sub "${Bucket.Arn}/gateway.yaml.template", !Sub "${Bucket.Arn}/kit/*"]
+                Resource: [!Sub "${Bucket.Arn}/gateway.yaml.template", !Sub "${Bucket.Arn}/apply-request.json", !Sub "${Bucket.Arn}/kit/*"]
               - Sid: DeployEnv
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -557,6 +618,42 @@ Resources:
                   )
                 - aws s3api get-object --bucket "$CONSOLE_BUCKET" --key kit/apply.sh /tmp/apply.sh > /dev/null
                 - GATEWAY_DIR="$CODEBUILD_SRC_DIR/cdk" bash /tmp/apply.sh
+
+  # 管理画面が apply-request.json を置くと、その版の番号（REQUEST_VERSION）だけを渡して反映のビルドを始める。
+  # 渡す値はここで決まっていて、管理画面からは実行する中身を変えられない
+  ApplyTriggerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: events.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: start-apply
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: codebuild:StartBuild, Resource: !GetAtt ApplyProject.Arn }
+
+  ApplyTrigger:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: admin-console apply request -> CodeBuild
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket: { name: [!Ref Bucket] }
+          object: { key: [apply-request.json] }
+      Targets:
+        - Id: apply
+          Arn: !GetAtt ApplyProject.Arn
+          RoleArn: !GetAtt ApplyTriggerRole.Arn
+          RetryPolicy: { MaximumRetryAttempts: 3, MaximumEventAgeInSeconds: 240 }
+          InputTransformer:
+            InputPathsMap: { ver: "$.detail.object.version-id" }
+            InputTemplate: >-
+              {"environmentVariablesOverride": [{"name": "REQUEST_VERSION", "value": <ver>, "type": "PLAINTEXT"}]}
 
 Outputs:
   ConsoleUrl:

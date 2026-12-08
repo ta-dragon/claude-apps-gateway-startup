@@ -64,11 +64,16 @@ CLIENT_ID = E("CONSOLE_CLIENT_ID") or ""                 # 管理画面用の Co
 OIDC_ISSUER = (E("OIDC_ISSUER") or (f"https://cognito-idp.{REGION}.amazonaws.com/{POOL_ID}" if REGION and POOL_ID else "")).rstrip("/")
 BUCKET = E("CONSOLE_BUCKET") or ""                       # gateway.yaml.template と記録を置く S3 バケット
 APPLY_PROJECT = E("APPLY_PROJECT") or ""                 # 反映（deploy.sh）を実行する CodeBuild のプロジェクト
+CONSOLE_CIDR = E("CONSOLE_CIDR") or ""                   # 管理画面のタスクが動く範囲（ゲートウェイの allow_cidrs に入れる）
 SESSION_HOURS = float(E("SESSION_HOURS") or "8")         # ログインしてから切れるまで
 RECHECK_MINUTES = float(E("SESSION_RECHECK_MINUTES") or "15")  # Cognito で権限を確かめ直す間隔
+# Cognito で確かめられない状態（AWS の失敗）がこれより長く続いたら、ログインし直してもらう
+UNVERIFIED_MINUTES = float(E("SESSION_UNVERIFIED_MINUTES") or "30")
 TEMPLATE_KEY = "gateway.yaml.template"
 STATE_KEY = "state.json"
 APPLY_KEY = "apply.json"
+REQUEST_KEY = "apply-request.json"  # 反映の依頼。置くと EventBridge が CodeBuild を始める（aws/console-stack.yaml）
+APPLY_START_WAIT = int(E("APPLY_START_WAIT") or "300")  # 依頼からこの秒数までに始まらないビルドは、deploy.sh を実行しない
 ADMIN_KEY = None  # Secrets Manager から取り出してメモリにだけ置く
 CLIENT_SECRET = None  # 管理画面用クライアントのシークレット。起動時に Cognito から読み、メモリにだけ置く
 ACCOUNT = ""  # 起動時に sts get-caller-identity で確かめた AWS アカウント
@@ -335,6 +340,9 @@ def gw(method, path, query=None, body=None, timeout=30):
             msg = json.loads(e.read().decode())["error"]["message"]
         except Exception:
             msg = e.reason
+        if e.code == 403 and CONSOLE_CIDR:
+            msg = (f"{msg}（ゲートウェイの access_control.allow_cidrs に管理画面の範囲 {CONSOLE_CIDR} が入っているか、"
+                   "入れたあとに反映したかを確かめてください）")
         raise Fail(f"ゲートウェイが HTTP {e.code} を返しました: {msg}", 502)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise Fail(f"ゲートウェイに接続できません（GW={GW} と、ゲートウェイのロードバランサーのセキュリティグループを確認）: {getattr(e, 'reason', e)}", 502)
@@ -766,11 +774,23 @@ class Job:
                 return
             self.token = nxt
 
+    def _find_build(self):
+        """依頼（apply-request.json の版）で EventBridge が始めたビルドを探す。まだなければ None。"""
+        ids = aws("codebuild", "list-builds-for-project", "--project-name", APPLY_PROJECT,
+                  "--sort-order", "DESCENDING", "--max-items", "20").get("ids") or []
+        if not ids:
+            return None
+        for b in aws("codebuild", "batch-get-builds", "--ids", *ids).get("builds") or []:
+            envs = (b.get("environment") or {}).get("environmentVariables") or []
+            if any(e.get("name") == "REQUEST_VERSION" and e.get("value") == self.run["request"] for e in envs):
+                return b.get("id")
+        return None
+
     def refresh(self, force=False):
         """（self.lock の中で呼ぶ）CodeBuild の状態とログを読み進める。問い合わせは3秒に1回まで。"""
         self._load()
         run = self.run
-        if not run or not run.get("build"):
+        if not run:
             return
         if run.get("result"):
             if not self.logs_done:  # 起動し直したあと、終わった反映のログを一度だけ読む
@@ -780,6 +800,16 @@ class Job:
         if not force and time.time() - self.checked < 3:
             return
         self.checked = time.time()
+        if not run.get("build"):
+            bid = self._find_build()
+            if not bid:
+                # 締め切りを過ぎて始まったビルドは、apply.sh が deploy.sh を実行せずに止まる
+                if time.time() > run.get("deadline", 0) + 30:
+                    self._finish("ng", "NOT_STARTED")
+                return
+            run["build"] = bid
+            run["head"] = list(run.get("head") or []) + [f"CodeBuild（{APPLY_PROJECT}）で反映を始めました。ビルド ID: {bid}"]
+            self._save()
         builds = aws("codebuild", "batch-get-builds", "--ids", run["build"]).get("builds") or []
         if not builds:
             self._finish("ng", "NOT_FOUND")
@@ -811,12 +841,15 @@ class Job:
                 run["tail"] = [f"NG: deploy.sh は終わりましたが、反映の記録を残せませんでした（{e}）。もう一度反映してください"]
         elif status == "NOT_FOUND":
             run["tail"] = [f"NG: CodeBuild のビルド {run['build']} が見つかりません。もう一度反映してください"]
+        elif status == "NOT_STARTED":
+            run["tail"] = [f"NG: 反映を依頼してから {APPLY_START_WAIT} 秒たっても、CodeBuild（{APPLY_PROJECT}）が始まりませんでした。"
+                           "利用者の設定は前のままです。EventBridge のルールと CodeBuild の履歴を確かめ、もう一度反映してください"]
         else:
             run["tail"] = [f"NG: 反映が{BUILD_JA.get(status, status)}で終わりました。利用者の設定は前のままです。"
                            "上のログの NG の行やエラーを見て直し、もう一度反映してください"]
         self._save()
         audit("apply", APPLY_PROJECT, run["result"] == "ok",
-              {"build": run["build"], "status": status, "version": run.get("version"), "target": run.get("target")},
+              {"build": run.get("build"), "request": run.get("request"), "status": status, "version": run.get("version"), "target": run.get("target")},
               by=run.get("by"))
 
     def state(self):
@@ -865,24 +898,25 @@ def start_apply(b):
             JOB.refresh(force=True)
             if JOB.state() == "running":
                 raise Fail("反映を実行中です。終わるまで待ってください", 409)
-            env = {"TEMPLATE_BUCKET": BUCKET, "TEMPLATE_KEY": TEMPLATE_KEY, "TEMPLATE_VERSION": ver,
-                   "EXPECT_ACCOUNT": t["account"], "EXPECT_HOSTNAME": t["hostname"], "EXPECT_POOL": t["pool"],
-                   "EXPECT_REGION": t["region"], "EXPECT_POLICIES_SHA256": policies_digest(pols)}
-            req = {"projectName": APPLY_PROJECT,
-                   "environmentVariablesOverride": [{"name": k, "value": v, "type": "PLAINTEXT"} for k, v in env.items()]}
-            build = (aws("codebuild", "start-build", "--cli-input-json", json.dumps(req)).get("build") or {}).get("id")
-            if not build:
-                raise Fail("CodeBuild のビルドを始められませんでした", 502)
-            JOB.run = {"build": build, "started": now_iso(), "finished": None, "result": None, "etag": etag,
-                       "version": ver, "policies": pols, "target": {k: t[k] for k in TARGET_KEYS},
-                       "by": getattr(CTX, "user", None),
+            # 管理画面は CodeBuild を直接始めない。S3 に依頼を置くと、EventBridge がその版の番号だけを渡して
+            # 決まった中身のビルドを始める（管理画面の権限で、反映の中身を差し替えられないように）
+            now = int(time.time())
+            req = {"template_version": ver, "account": t["account"], "hostname": t["hostname"], "pool": t["pool"],
+                   "region": t["region"], "policies_sha256": policies_digest(pols), "by": getattr(CTX, "user", None),
+                   "at": now, "deadline": now + APPLY_START_WAIT}
+            rv = s3_put(REQUEST_KEY, json.dumps(req, ensure_ascii=False), ctype="application/json")
+            if not rv:
+                raise Fail(f"s3://{BUCKET} のバージョン管理が有効ではないため、反映を依頼できません", 500)
+            JOB.run = {"request": rv, "build": None, "deadline": req["deadline"], "started": now_iso(), "finished": None,
+                       "result": None, "etag": etag, "version": ver, "policies": pols,
+                       "target": {k: t[k] for k in TARGET_KEYS}, "by": req["by"],
                        "head": [f"反映先: AWS アカウント {t['account']}、{t['hostname']}、ユーザープール {t['pool']}、リージョン {t['region']}",
-                                f"CodeBuild（{APPLY_PROJECT}）で反映を始めました。ビルド ID: {build}"],
+                                f"反映を依頼しました。CodeBuild（{APPLY_PROJECT}）が始まるのを待っています"],
                        "tail": []}
             JOB.loaded = True
             JOB._reset_logs()
             JOB._save()
-    audit("apply.start", APPLY_PROJECT, True, {"build": build, "version": ver, "target": JOB.run["target"], "etag": etag})
+    audit("apply.start", APPLY_PROJECT, True, {"request": rv, "version": ver, "target": JOB.run["target"], "etag": etag})
 
 
 # ---------------------------------------------------------------- API の処理
@@ -1469,6 +1503,8 @@ PENDING = {}         # state → ログインの途中の情報（10分で捨て
 SESSIONS = {}        # セッション ID → ログイン中の人
 AUTH_LOCK = threading.Lock()
 LOGIN_TTL = 600
+PENDING_MAX = 1000
+NEXT_RE = re.compile(r"/[A-Za-z0-9._~/-]*(#[A-Za-z0-9_-]{1,64})?")  # ログイン後の戻り先（このサイトの中のパスと、画面のタブ）
 
 
 class Denied(Exception):
@@ -1541,8 +1577,9 @@ def begin_login(nxt):
     with AUTH_LOCK:
         for k in [k for k, v in PENDING.items() if v["at"] < now - LOGIN_TTL]:
             del PENDING[k]
-        if len(PENDING) > 1000:
-            raise Fail("ログインの途中の人が多すぎます。しばらく待ってからやり直してください", 429)
+        # 多すぎるときは古いものから捨てる（/login の連打で、ほかの人がログインできなくならないように）
+        for k in sorted(PENDING, key=lambda k: PENDING[k]["at"])[:max(0, len(PENDING) - PENDING_MAX + 1)]:
+            del PENDING[k]
         PENDING[state] = {"at": now, "nonce": nonce, "verifier": verifier, "next": nxt}
     q = {"response_type": "code", "client_id": CLIENT_ID, "redirect_uri": redirect_uri(),
          "scope": "openid email profile", "state": state, "nonce": nonce,
@@ -1595,6 +1632,14 @@ def finish_login(code, state, browser_state):
     return sid, p["next"]
 
 
+def safe_next(nxt):
+    """ログイン後の戻り先。このサイトの中のパス（英数字と ._~/- だけ。最後に #タブ名 を付けてよい）でなければ / にする。
+    \\ や改行を含む値は、外のサイトへの移動や、応答のヘッダーの差し込みに使われるため通さない。"""
+    if not isinstance(nxt, str) or not NEXT_RE.fullmatch(nxt) or nxt.startswith("//"):
+        return "/"
+    return nxt
+
+
 def still_admin(s):
     """Cognito で、まだ有効で、まだ管理者グループに入っているか確かめる。分からないとき（AWS の失敗）は None。"""
     try:
@@ -1618,16 +1663,24 @@ def session_of(sid):
         if not s or s["exp"] < now:
             SESSIONS.pop(sid, None)
             return None
-        due = now - s["checked"] >= RECHECK_MINUTES * 60
+        due = now - s["checked"] >= RECHECK_MINUTES * 60 and (
+            now >= s.get("retry", 0) or now - s["checked"] >= UNVERIFIED_MINUTES * 60)
     if due:
         ok = still_admin(s)
         with AUTH_LOCK:
+            if ok is None and now - s["checked"] >= UNVERIFIED_MINUTES * 60:
+                # Cognito で確かめられないまま長く続くときは、通さない（外された人が使い続けられないように）
+                ok, reason = False, "Cognito で権限を確かめられない状態が続いた"
+            else:
+                reason = "無効化されたか、管理者グループから外れた"
             if ok is False:
                 SESSIONS.pop(sid, None)
-                audit("session.revoke", s["email"], True, {"reason": "無効化されたか、管理者グループから外れた"}, by=s["email"])
+                audit("session.revoke", s["email"], True, {"reason": reason}, by=s["email"])
                 return None
             if ok:
                 s["checked"] = now
+            else:
+                s["retry"] = now + 60  # 確かめられなかったときは、1分おいてから問い合わせ直す
     return s
 
 
@@ -1734,9 +1787,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(421, "Host が正しくありません")
         CTX.user = None
         if method == "GET" and path == "/login":
-            nxt = (q.get("next") or ["/"])[0]
-            if not nxt.startswith("/") or nxt.startswith("//"):
-                nxt = "/"
+            nxt = safe_next((q.get("next") or ["/"])[0])
             try:
                 loc, state = begin_login(nxt)
             except Fail as e:
@@ -1745,18 +1796,24 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/oauth/callback":
             clear = cookie("acs_login", "", 0)
             if "error" in q:
-                return self.send_page(403, page("ログインできませんでした", (q.get("error_description") or q["error"])[0],
+                # 文言は URL から誰でも差し込めるので出さず、決まった形のエラーコードだけを出す
+                code = q["error"][0] if re.fullmatch(r"[a-z_]{1,64}", q["error"][0]) else "unknown"
+                return self.send_page(403, page("ログインできませんでした", f"Cognito がエラー（{code}）を返しました。",
                                                 link=("/login", "もう一度ログインする")), {"Set-Cookie": clear})
             try:
                 sid, nxt = finish_login((q.get("code") or [""])[0], (q.get("state") or [""])[0], self.cookie("acs_login"))
             except Denied as e:
                 audit("login", None, False, {"reason": str(e)})
+                try:
+                    again = logout_url()
+                except Fail:
+                    again = "/login"
                 return self.send_page(403, page("権限がありません", str(e), "管理画面を使うには、管理者に管理者グループへ入れてもらってください。",
-                                                link=(logout_url(), "別のアカウントでログインする")), {"Set-Cookie": clear})
+                                                link=(again, "別のアカウントでログインする")), {"Set-Cookie": clear})
             except Fail as e:
                 return self.send_page(e.status, page("ログインできませんでした", str(e), link=("/login", "もう一度ログインする")),
                                       {"Set-Cookie": clear})
-            return self.redirect(nxt, [clear, cookie("acs", sid, int(SESSION_HOURS * 3600))])
+            return self.redirect(safe_next(nxt), [clear, cookie("acs", sid, int(SESSION_HOURS * 3600))])
         if method == "GET" and path == "/logged-out":
             return self.send_page(200, page("ログアウトしました", "管理画面からログアウトしました。", link=("/login", "もう一度ログインする")))
         if method == "GET" and path in PUBLIC_STATIC:
@@ -1775,8 +1832,11 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             if self.headers.get("X-Console") != "1" or (origin and origin != CONSOLE_URL):
                 return self.send_text(403, "画面以外からの変更は受け付けません")
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 1_000_000:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self.send_text(400, "Content-Length が正しくありません")
+            if n < 0 or n > 1_000_000:
                 return self.send_text(413, "too large")
             if n:
                 if not (self.headers.get("Content-Type") or "").startswith("application/json"):

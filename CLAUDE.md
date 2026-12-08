@@ -25,7 +25,8 @@ claude-apps-gateway（anthropic-on-aws の Claude 用ゲートウェイ）を AW
 - `console.py`: サーバー。Python 標準ライブラリと PyYAML だけを使い、AWS には `aws` CLI を subprocess で呼び出します。ECS Fargate で 1台だけ動かし、ポート 18765 で待ち受けます。設定はすべて環境変数で受け取ります（一覧は `admin-console/README.md`）。
 - ログイン: Cognito の認可コードフロー（PKCE・state・nonce）。管理画面用のアプリケーションクライアント（シークレットつき）を使い、ID トークンの `cognito:groups` に `gateway.yaml.template` の `admin.admin_groups` のグループがある人だけを入れます。セッションはメモリに持ち、8時間で切れ、15分ごとに Cognito で確かめ直します。
 - 置き場所: `gateway.yaml.template`・`state.json`・`apply.json` は S3（バージョン管理つき）に置き、`If-Match` で書きます。監査ログは標準出力に1行の JSON で出し、CloudWatch Logs に残します。
-- 反映: CodeBuild（`<GATEWAY_NAME>-admin-console-apply`）を始め、`aws/apply.sh` が反映先と policies を確かめてから deploy.sh を実行します。経過は CodeBuild とそのログから読みます。
+- 反映: 管理画面は S3 に反映の依頼（`apply-request.json`）を置くだけで、EventBridge が CodeBuild（`<GATEWAY_NAME>-admin-console-apply`）を始めます（管理画面のロールは StartBuild を持たない）。`aws/apply.sh` が依頼・反映先・policies を確かめてから deploy.sh を実行します。経過は CodeBuild とそのログから読みます。
+- ネットワーク: 管理画面のタスクは専用のサブネットで動かし、その範囲をゲートウェイの `allow_cidrs` に入れます。ゲートウェイの `trusted_proxies` と同じ範囲に置くと、管理 API が 403 になります（`deploy-console.sh` が範囲を選び、S3 の `gateway.yaml.template` に足す）。
 - `static/index.html`・`app.js`・`style.css`: 画面。ビルドの手順はありません。
 - `aws/`: AWS に置くための道具。`deploy-console.sh`（作業用 PC で実行）、`console-stack.yaml`（CloudFormation）、`Dockerfile`、`apply.sh`。
 - 画面のタブ: ホーム / ユーザー / グループとモデル / 部署 / 利用料 / 利用上限 / 反映（デプロイ）。
