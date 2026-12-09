@@ -47,7 +47,7 @@ test.describe("ログイン", () => {
 
   test("ログインが切れたら、ログインし直して画面に戻る", async ({ page }) => {
     await ui.open(page, url, "users");
-    env.bash("restart-console.sh");  // 管理画面を起動し直すと、セッションは消える
+    await env.restartConsole();  // 管理画面を起動し直すと、セッションは消える
     await page.locator('#tab-users [data-reload="users"]').click();
     await expect(page.locator("#whoami")).toHaveText("admin@example.co.jp");
     await expect(page).toHaveURL(/\/#users$/);

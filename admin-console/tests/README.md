@@ -109,7 +109,7 @@ bash dev-up.sh
 | `t8.py` | 管理 API キーの送信先の制限と、`/effective` のページのたどり方 |
 | `t9.py` | ホーム（`/api/dashboard`）の集計 |
 | `t10.sh` | ログイン（管理者グループだけ、ID トークンの確かめ、state・nonce・PKCE、戻り先（ほかのサイトへ移さない・ヘッダーを差し込ませない）、ログアウト、権限の確かめ直し（Cognito に問い合わせられない状態が続いたら締め出す）、Host・Origin） |
-| `bin/aws` | `aws` CLI の模擬（cognito-idp・secretsmanager・sts・s3api・codebuild・logs の一部）。状態は `mock-state.json`、S3 は `s3/`、CodeBuild は `cb/` に持つ。`apply-request.json` を置くと反映のビルドを始める（`mock-fail` に `eventbridge` の行があれば始めない）。`codebuild start-build` は権限がないものとして断る |
+| `bin/aws` | `aws` CLI の模擬（cognito-idp・secretsmanager・sts・s3api・codebuild・logs の一部）。状態は `mock-state.json`、S3 は `s3/`、CodeBuild は `cb/` に持つ。`apply-request.json` を置くと反映のビルドを始める（`mock-fail` に `eventbridge` の行があれば始めない）。`codebuild start-build` は権限がないものとして断る。失敗の行は、コンテナー画像の AWS CLI v2 と同じく `aws: [ERROR]: ` を前に付けて出す |
 | `gwdir/` | 試験用のゲートウェイのフォルダ。`gateway.yaml.template` と `scripts/stamp-config.sh` は anthropic-on-aws の claude-apps-gateway から持ってきたもの、`scripts/deploy.sh` は模擬 |
 | `gateway-test.yaml` | 実物のゲートウェイを試験用に動かす設定 |
 | `get-claude.sh` | 実物のゲートウェイを `.bin/claude` に取ってくる |

@@ -21,11 +21,23 @@ async function fresh() {
   const out = bash("e2e/fresh.sh").trim().split("\n");
   const url = out[out.length - 1];
   if (!/^http:\/\/127\.0\.0\.1:18765\/$/.test(url)) throw new Error("管理画面の URL を取れませんでした: " + out.join("\n"));
+  await waitConsole();
+  return url;
+}
+
+// 管理画面にこのマシンから接続できるまで待つ（Windows では、WSL で管理画面を起動し直してから転送が戻るまで間がある）
+async function waitConsole() {
   for (let i = 0; i < 60; i++) {
-    try { await fetch("http://127.0.0.1:18765/healthz"); return url; } catch { /* まだ */ }
+    try { await fetch("http://127.0.0.1:18765/healthz"); return; } catch { /* まだ */ }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error("管理画面に接続できません: " + url);
+  throw new Error("管理画面に接続できません: http://127.0.0.1:18765/");
+}
+
+// 状態を消さずに管理画面だけを起動し直し、接続できるまで待つ（セッションは消える）
+async function restartConsole() {
+  bash("restart-console.sh");
+  await waitConsole();
 }
 
 // 模擬の Cognito でログインする人。null で既定（管理者の admin@example.co.jp）に戻す
@@ -76,4 +88,4 @@ function audit() {
   return consoleOut().split("\n").filter((l) => l.startsWith('{"type": "audit"')).map((l) => JSON.parse(l));
 }
 
-module.exports = { TESTS, bash, fresh, login, setIdpUser, mockState, setDeploy, setMockFail, sql, todayUtc, template, templateVersions, s3File, audit, consoleOut, file };
+module.exports = { TESTS, bash, fresh, restartConsole, login, setIdpUser, mockState, setDeploy, setMockFail, sql, todayUtc, template, templateVersions, s3File, audit, consoleOut, file };

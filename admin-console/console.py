@@ -144,7 +144,9 @@ def aws(*args, timeout=60):
         raise Fail(f"aws {args[0]} {args[1]} が {timeout} 秒以内に終わりませんでした", 504)
     if p.returncode != 0:
         msg = (p.stderr or p.stdout).strip().splitlines()
-        raise Fail(f"aws {args[0]} {args[1]} が失敗しました: {msg[-1] if msg else p.returncode}", 502)
+        # AWS CLI v2（コンテナー画像の版）は「aws: [ERROR]: 」を前に付けるので、画面に出す前に外す
+        last = re.sub(r"^aws: \[ERROR\]: ", "", msg[-1]) if msg else p.returncode
+        raise Fail(f"aws {args[0]} {args[1]} が失敗しました: {last}", 502)
     out = p.stdout.strip()
     return json.loads(out) if out else {}
 

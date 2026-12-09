@@ -19,7 +19,8 @@ def opt(name, multi=False):
         return out
     return args[i+1]
 def die(msg, code=254):
-    sys.stderr.write(f"\nAn error occurred ({msg})\n"); sys.exit(code)
+    # AWS CLI v2（管理画面のコンテナー画像の版）と同じく、「aws: [ERROR]: 」を前に付ける
+    sys.stderr.write(f"\naws: [ERROR]: An error occurred ({msg})\n"); sys.exit(code)
 def save(): json.dump(st, open(st_path, "w"), indent=1)
 fail = os.environ.get("MOCK_FAIL", "")
 svc, op = args[0], args[1]

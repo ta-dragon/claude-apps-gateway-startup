@@ -34,6 +34,8 @@ ok "$(jqb '[u for u in d["users"] if u["email"]=="a@example.co.jp"][0]["usage"][
 ok "$(jqb '[u for u in d["users"] if u["email"]=="c@example.co.jp"][0]["usage"]["daily"]["spend"]')" 0 "未利用の c は 0"
 ok "$(A POST users -d '{"email":"new@example.co.jp","groups":["claude-standard"]}')" 200 "追加"
 ok "$(A POST users -d '{"email":"new@example.co.jp","groups":["claude-standard"]}')" 502 "同じ人の再追加は失敗"
+ok "$(jqb '"aws: [ERROR]" in d["error"]')" False "エラーの文に aws CLI v2 の前置きを出さない"
+ok "$(jqb '"UsernameExistsException" in d["error"]')" True "エラーの文に理由が残る"
 ok "$(A POST users -d '{"email":"x@other.com","groups":[]}')" 400 "許可ドメイン外は 400"; body
 ok "$(A POST users -d '{"email":"bad","groups":[]}')" 400 "形式違いは 400"
 ok "$(A POST users -d '{"email":"n2@example.co.jp","groups":["nope"]}')" 400 "存在しないグループは 400"
